@@ -142,8 +142,9 @@ struct Args {
     #[arg(short = 'e', long = "end", default_value = "")]
     end_pattern: String,
 
-    #[arg(short = 'f', long = "full-key")]
-    show_full_key: bool,
+    /// Print the full private key (default: redacted)
+    #[arg(long = "show-key")]
+    show_key: bool,
 
     #[arg(short = 'p', long = "password")]
     password: Option<String>,
@@ -241,7 +242,7 @@ fn claim_and_save(
     found_count: &AtomicUsize,
     saved_count: &AtomicUsize,
     args_count: usize,
-    show_full_key: bool,
+    show_key: bool,
     #[cfg(feature = "mnemonic")] mnemonic: Option<&str>,
 ) -> bool {
     let idx = found_count.fetch_add(1, Ordering::AcqRel);
@@ -255,7 +256,7 @@ fn claim_and_save(
                 println!("\n🎉 Found wallet {} of {}", idx + 1, args_count);
                 println!("Address:    0x{}", hex::encode(wallet.address));
                 let pk = hex::encode(wallet.to_bytes());
-                if show_full_key {
+                if show_key {
                     println!("PrivateKey: {}", pk);
                 } else {
                     println!("PrivateKey: {}", redact_private_key(&pk));
@@ -478,7 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let args_show_mnemonic = args.show_mnemonic;
         let password = password.clone();
         let output_dir = output_dir.clone();
-        let args_show_full_key = args.show_full_key;
+        let args_show_key = args.show_key;
         let pb = pb.clone();
 
         handles.push(thread::spawn(move || {
@@ -599,7 +600,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &found_count,
                             &saved_count,
                             args_count,
-                            args_show_full_key,
+                            args_show_key,
                             #[cfg(feature = "mnemonic")]
                             None,
                         ) {

@@ -23,4 +23,4 @@ cargo build --release --features mnemonic
 
 - Generated wallets are encrypted with passwords
 - Private keys are redacted by default
-- Use `--full-key` to show complete private keys 
+- Use `--show-key` to print the full private key (default is redacted) 
