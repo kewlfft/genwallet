@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use clap::Parser;
+use core::fmt::NumBuffer;
 use std::fs;
 use std::path::Path;
 use rpassword::prompt_password;
@@ -331,11 +332,11 @@ fn match_prefix_suffix_bytes(
 
 fn format_metric(n: f64) -> String {
     if n >= 1e9 {
-        format!("{:.2}G", n / 1e9)
+        format!("{:.2}G", n.algebraic_div(1e9))
     } else if n >= 1e6 {
-        format!("{:.2}M", n / 1e6)
+        format!("{:.2}M", n.algebraic_div(1e6))
     } else if n >= 1e3 {
-        format!("{:.2}k", n / 1e3)
+        format!("{:.2}k", n.algebraic_div(1e3))
     } else {
         format!("{:.0}", n)
     }
@@ -347,11 +348,11 @@ fn format_eta(secs: f64) -> String {
     } else if secs < 60.0 {
         format!("{:.0}s", secs)
     } else if secs < 3600.0 {
-        format!("{:.0}m", secs / 60.0)
+        format!("{:.0}m", secs.algebraic_div(60.0))
     } else if secs < 86400.0 {
-        format!("{:.1}h", secs / 3600.0)
+        format!("{:.1}h", secs.algebraic_div(3600.0))
     } else {
-        format!("{:.1}d", secs / 86400.0)
+        format!("{:.1}d", secs.algebraic_div(86400.0))
     }
 }
 
@@ -448,13 +449,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let current_attempts = monitor_attempts.load(Ordering::Relaxed);
             let attempts_per_wallet = if current_found > 0 {
-                current_attempts as f64 / current_found as f64
+                (current_attempts as f64).algebraic_div(current_found as f64)
             } else {
                 monitor_difficulty
             };
             let remaining = monitor_args_count.saturating_sub(current_found);
             let target = current_attempts
-                .saturating_add((attempts_per_wallet * remaining as f64) as u64)
+                .saturating_add(
+                    attempts_per_wallet
+                        .algebraic_mul(remaining as f64)
+                        as u64,
+                )
                 .max(current_attempts.saturating_add(1));
 
             monitor_pb.set_length(target);
@@ -624,12 +629,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elapsed = start_time.elapsed();
     let total_attempts = total_attempts.load(Ordering::Relaxed);
     let found = saved_count.load(Ordering::Relaxed);
-    let rate = total_attempts as f64 / elapsed.as_secs_f64();
+    let rate = (total_attempts as f64).algebraic_div(elapsed.as_secs_f64());
 
+    let mut num_buf = NumBuffer::new();
     println!("\n=== Summary ===");
-    println!("Generated {} wallet(s) successfully", found);
-    println!("Total attempts: {}M", total_attempts / 1_000_000);
-    println!("Average rate: {:.0}K attempts/second", rate / 1_000.0);
+    println!(
+        "Generated {} wallet(s) successfully",
+        (found as u64).format_into(&mut num_buf)
+    );
+    println!(
+        "Total attempts: {}M",
+        (total_attempts / 1_000_000).format_into(&mut num_buf)
+    );
+    println!(
+        "Average rate: {:.0}K attempts/second",
+        rate.algebraic_div(1_000.0)
+    );
     if args.count > 1 {
         println!("All wallets saved to: {}", output_dir);
     }
@@ -670,5 +685,18 @@ mod glv_tests {
                 "GLV mismatch for which={which}"
             );
         }
+    }
+
+    #[test]
+    fn rust198_num_buffer_format_into() {
+        let mut buf = NumBuffer::new();
+        assert_eq!(1_234_567u64.format_into(&mut buf), "1234567");
+    }
+
+    #[test]
+    fn rust198_algebraic_float_ops() {
+        let rate = 10.0_f64.algebraic_div(2.0);
+        let eta = rate.algebraic_mul(100.0);
+        assert!(rate > 0.0 && eta > 0.0);
     }
 }

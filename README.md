@@ -4,6 +4,8 @@ Ethereum wallet generator with pattern matching.
 
 ## Build
 
+Requires **Rust 1.98+**.
+
 ```bash
 cargo build --release
 ```
