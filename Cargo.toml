@@ -1,6 +1,6 @@
 [package]
 name = "genwallet"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.98"
 
@@ -25,10 +25,14 @@ rand = { version = "0.10.2", features = ["std", "std_rng"] }
 # Utilities
 clap = { version = "4.6.6", features = ["derive"] }
 rpassword = "7.5.4"
-sha3 = "0.12.0"
+keccak-asm = "0.1.8"
 hex = "0.4.3"
 dirs = "6.0.0"
 indicatif = "0.18.6"
+
+[[bench]]
+name = "hotpath"
+harness = false
 
 [profile.release]
 opt-level = 3

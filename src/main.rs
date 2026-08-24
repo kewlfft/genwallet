@@ -1,3 +1,6 @@
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("genwallet requires x86_64 (keccak-asm)");
+
 #[cfg(feature = "mnemonic")]
 use bip39::Mnemonic;
 use k256::{AffinePoint, FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
@@ -24,7 +27,7 @@ use std::fs;
 use std::path::Path;
 use rpassword::prompt_password;
 use std::thread;
-use sha3::{Keccak256, Digest};
+use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
 /// secp256k1 GLV eigenvalue λ: φ(P) = λ·P = (β·x, y).
