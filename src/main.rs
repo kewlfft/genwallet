@@ -2,7 +2,9 @@
 compile_error!("genwallet requires x86_64 (keccak-asm)");
 
 #[cfg(feature = "mnemonic")]
-use bip39::Mnemonic;
+use bip32::XPrv;
+#[cfg(feature = "mnemonic")]
+use bip39::{Language, Mnemonic, WordCount};
 use k256::{AffinePoint, FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::hazmat::FieldArithmetic;
@@ -11,8 +13,6 @@ use k256::elliptic_curve::point::{AffineCoordinates, BatchNormalize};
 use rand::distr::{Alphanumeric, SampleString};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-#[cfg(feature = "mnemonic")]
-use bip32::XPrv;
 use scrypt::{scrypt, Params as ScryptParams};
 use aes::Aes128;
 use ctr::Ctr32BE;
@@ -24,11 +24,19 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use core::fmt::NumBuffer;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use rpassword::prompt_password;
 use std::thread;
 use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
+
+/// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
+#[cfg(feature = "mnemonic")]
+static ETH_DERIVATION_PATH: LazyLock<bip32::DerivationPath> = LazyLock::new(|| {
+    "m/44'/60'/0'/0/0"
+        .parse()
+        .expect("static BIP44 Ethereum path")
+});
 
 /// secp256k1 GLV eigenvalue λ: φ(P) = λ·P = (β·x, y).
 /// Each walked point yields 6 address candidates: ±P, ±φ(P), ±φ²(P).
@@ -61,14 +69,20 @@ static GLV_BETA: LazyLock<FieldElement> = LazyLock::new(|| {
 #[inline(always)]
 fn recover_glv_scalar(base: &Scalar, offset: u64, which: u8) -> Scalar {
     let mut k = *base + Scalar::from(offset);
-    let power = which >> 1;
-    for _ in 0..power {
-        k *= *GLV_LAMBDA;
-    }
+    k = match which >> 1 {
+        0 => k,
+        1 => k * *GLV_LAMBDA,
+        _ => k * *GLV_LAMBDA * *GLV_LAMBDA,
+    };
     if which & 1 != 0 {
         k = -k;
     }
     k
+}
+
+#[inline(always)]
+fn address_from_keccak(hash: &[u8; 32]) -> [u8; 20] {
+    hash[12..].try_into().expect("keccak digest is 32 bytes")
 }
 
 /// Six (x‖y) pubkey encodings: ±P, ±φ(P), ±φ²(P) via β·x (no field inversion).
@@ -102,29 +116,22 @@ struct SimpleWallet {
 
 impl SimpleWallet {
     fn new(private_key: SecretKey) -> Self {
-        let public_key = private_key.public_key();
-        let point = public_key.as_affine();
+        let point = private_key.public_key().as_affine();
         let mut hasher = Keccak256::new();
         hasher.update(point.x());
         hasher.update(point.y());
         let hash = hasher.finalize();
-
-        let mut address = [0u8; 20];
-        address.copy_from_slice(&hash[12..]);
-        Self { private_key, address }
+        Self {
+            private_key,
+            address: address_from_keccak(&hash.into()),
+        }
     }
 
     #[cfg(feature = "mnemonic")]
     fn from_mnemonic(mnemonic: &Mnemonic) -> Result<Self, Box<dyn std::error::Error>> {
         let seed = mnemonic.to_seed("");
-        let mut xprv = XPrv::new(&seed)?;
-        // m/44'/60'/0'/0/0
-        xprv = xprv.derive_child(bip32::ChildNumber::new(44, true)?)?;
-        xprv = xprv.derive_child(bip32::ChildNumber::new(60, true)?)?;
-        xprv = xprv.derive_child(bip32::ChildNumber::new(0, true)?)?;
-        xprv = xprv.derive_child(bip32::ChildNumber::new(0, false)?)?;
-        xprv = xprv.derive_child(bip32::ChildNumber::new(0, false)?)?;
-        Ok(Self::new(SecretKey::from_slice(&xprv.to_bytes())?))
+        let xprv = XPrv::derive_from_path(&seed, &ETH_DERIVATION_PATH)?;
+        Ok(Self::new(xprv.private_key().clone()))
     }
 
     fn to_bytes(&self) -> [u8; 32] {
