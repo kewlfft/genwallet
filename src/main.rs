@@ -30,6 +30,9 @@ use std::thread;
 use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
+mod keccak_x8;
+use keccak_x8::keccak256_x8;
+
 /// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
 #[cfg(feature = "mnemonic")]
 static ETH_DERIVATION_PATH: LazyLock<bip32::DerivationPath> = LazyLock::new(|| {
@@ -510,7 +513,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 SecretKey::from_slice(&[1u8; 32]).unwrap()
             });
             let mut current_point = ProjectivePoint::from(initial_sk.public_key());
-            let mut hasher = Keccak256::new();
+            let simd = keccak_x8::simd_available();
+            let mut msgs = [[0u8; 64]; 8];
+            let mut tags = [(0usize, 0u8); 8];
+            let mut hashes = [[0u8; 32]; 8];
 
             let mut local_steps: u64 = 0;
             const BATCH_SIZE: usize = 2048;
@@ -574,11 +580,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let affine_points =
                     <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(&batch_points);
 
-                for (i, point) in affine_points.iter().enumerate() {
-                    for (x, y, which) in glv_pubkey_coords(point, &beta) {
-                        hasher.update(x);
-                        hasher.update(y);
-                        let hash = hasher.finalize_reset();
+                // 6 candidates per point, hashed 8 at a time; BATCH_SIZE * 6 is a multiple of 8.
+                const _: () = assert!(BATCH_SIZE * GLV_PER_POINT as usize % 8 == 0);
+                let mut candidates = affine_points.iter().enumerate().flat_map(|(i, point)| {
+                    glv_pubkey_coords(point, &beta).map(|(x, y, which)| (i, x, y, which))
+                });
+                for _ in 0..BATCH_SIZE * GLV_PER_POINT as usize / 8 {
+                    for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
+                        let (i, x, y, which) = candidates.next().expect("8 | candidates");
+                        msg[..32].copy_from_slice(&x);
+                        msg[32..].copy_from_slice(&y);
+                        *tag = (i, which);
+                    }
+                    keccak256_x8(&msgs, &mut hashes, simd);
+
+                    for (hash, &(i, which)) in hashes.iter().zip(&tags) {
                         let addr_bytes = &hash[12..];
 
                         if !match_prefix_suffix_bytes(

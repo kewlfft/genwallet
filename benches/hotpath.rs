@@ -14,6 +14,10 @@ use k256::elliptic_curve::point::{AffineCoordinates, BatchNormalize};
 use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, Secp256k1};
 use keccak_asm::{Digest, Keccak256};
 
+#[path = "../src/keccak_x8.rs"]
+#[allow(unused_imports)] // its #[cfg(test)] module is inert under harness = false
+mod keccak_x8;
+
 type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
 const GLV_BETA_BYTES: [u8; 32] = [
@@ -276,6 +280,65 @@ fn run<K: KeccakFn>(
     (total, total as f64 / start.elapsed().as_secs_f64())
 }
 
+/// Mirrors main.rs: GLV×6 candidates hashed 8 at a time, nybble matcher on each digest.
+fn run_x8(batch_size: usize, simd: bool) -> (u64, f64) {
+    assert!(batch_size * GLV_PER_POINT as usize % 8 == 0);
+    let mut current = ProjectivePoint::GENERATOR;
+    for _ in 0..97 {
+        current += AffinePoint::GENERATOR;
+    }
+    let g = AffinePoint::GENERATOR;
+    let beta = *GLV_BETA;
+    let base = Scalar::from(0x1234_5678u64);
+    let mut batch = vec![ProjectivePoint::IDENTITY; batch_size];
+    let mut msgs = [[0u8; 64]; 8];
+    let mut tags = [(0usize, 0u8); 8];
+    let mut hashes = [[0u8; 32]; 8];
+    let end_empty: [u8; 0] = [];
+
+    let mut step = |current: &mut ProjectivePoint| -> u64 {
+        let mut p = *current;
+        for slot in &mut batch {
+            *slot = p;
+            p += g;
+        }
+        let affines = <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(batch.as_slice());
+        let mut candidates = affines.iter().enumerate().flat_map(|(i, point)| {
+            glv_coords_current(point, &beta).map(|(x, y, which)| (i, x, y, which))
+        });
+        let mut addrs = 0u64;
+        for _ in 0..batch_size * GLV_PER_POINT as usize / 8 {
+            for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
+                let (i, x, y, which) = candidates.next().unwrap();
+                msg[..32].copy_from_slice(&x);
+                msg[32..].copy_from_slice(&y);
+                *tag = (i, which);
+            }
+            keccak_x8::keccak256_x8(&msgs, &mut hashes, simd);
+            for (hash, &(i, which)) in hashes.iter().zip(&tags) {
+                if match_nybbles(&hash[12..], &START_DEAD, &end_empty, Some(FAST_DEAD)) {
+                    black_box(recover_match(&base, i as u64, which));
+                }
+                addrs += 1;
+            }
+        }
+        *current = p;
+        addrs
+    };
+
+    let warm_deadline = Instant::now() + WARMUP;
+    while Instant::now() < warm_deadline {
+        step(&mut current);
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    let deadline = start + MEASURE;
+    while Instant::now() < deadline {
+        total += step(&mut current);
+    }
+    (total, total as f64 / start.elapsed().as_secs_f64())
+}
+
 fn row(label: &str, addrs: u64, rate: f64, baseline: f64) {
     let mult = rate / baseline;
     println!(
@@ -320,6 +383,19 @@ fn main() {
 
     let (a0, r0) = run::<AsmReset>(2048, GlvCoords::Current, Matcher::None, RecoverOnMatch::Off);
     row("baseline batch=2048 asm-reset", a0, r0, r0);
+
+    println!();
+    println!("-- 8-way keccak, main.rs loop (batch=2048, 4-nybble prefix) --");
+    let (am, rm) = run::<AsmReset>(2048, GlvCoords::Current, Matcher::NybblesDead, RecoverOnMatch::Match);
+    row("old main.rs loop (asm-reset)", am, rm, r0);
+    if keccak_x8::simd_available() {
+        let (ax, rx) = run_x8(2048, true);
+        row("x8 avx512", ax, rx, r0);
+    } else {
+        println!("x8 avx512: not available on this CPU");
+    }
+    let (af, rf) = run_x8(2048, false);
+    row("x8 fallback (keccak-asm)", af, rf, r0);
 
     println!();
     println!("-- batch size (asm-reset) --");
