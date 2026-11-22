@@ -501,12 +501,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         handles.push(thread::spawn(move || {
             let mut rng = StdRng::from_seed(seed);
 
-            let mut private_key_bytes = [0u8; 32];
-            rng.fill_bytes(&mut private_key_bytes);
-
-            let initial_sk = SecretKey::from_slice(&private_key_bytes).unwrap_or_else(|_| {
-                SecretKey::from_slice(&[1u8; 32]).unwrap()
-            });
+            let initial_sk = loop {
+                let mut private_key_bytes = [0u8; 32];
+                rng.fill_bytes(&mut private_key_bytes);
+                if let Ok(sk) = SecretKey::from_slice(&private_key_bytes) {
+                    break sk;
+                }
+                // Rejected (~2^-256): not in (0, n). Resample — never fall back to a fixed key.
+            };
             let mut walker = Walker::new(&ProjectivePoint::from(initial_sk.public_key()));
             let mut affine_points = Walker::new_batch_buffer();
             let simd = keccak_x8::simd_available();
@@ -601,8 +603,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         let wallet = SimpleWallet::new(SecretKey::from(nz));
 
-                        // Guard against a mismatched GLV reconstruction (debug builds only).
-                        #[cfg(debug_assertions)]
+                        // Always reconcile: hashed walk coords must match the recovered key's
+                        // address before we treat this as a vanity hit (release included).
                         if wallet.address.as_slice() != addr_bytes {
                             pb.suspend(|| {
                                 eprintln!(
@@ -731,5 +733,57 @@ mod glv_tests {
         let mnemonic = Mnemonic::from_entropy(&[0u8; 16]).expect("entropy");
         let wallet = SimpleWallet::from_mnemonic(&mnemonic).expect("derive");
         assert_ne!(wallet.address, [0u8; 20]);
+    }
+
+    /// Well-known vector: secp256k1 privkey `1` → `0x7e5f4552…5bdf`.
+    #[test]
+    fn ethereum_address_privkey_one() {
+        let mut bytes = [0u8; 32];
+        bytes[31] = 1;
+        let wallet = SimpleWallet::new(SecretKey::from_slice(&bytes).unwrap());
+        assert_eq!(
+            hex::encode(wallet.address),
+            "7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+        );
+    }
+
+    /// Walk → GLV coords → keccak_x8 → recover → SimpleWallet address.
+    #[test]
+    fn walk_glv_keccak_x8_recovers_matching_address() {
+        let base = Scalar::from(0x1111_2222_3333_4444u64);
+        let start = ProjectivePoint::GENERATOR * base;
+        let mut walker = Walker::new(&start);
+        let mut batch = Walker::new_batch_buffer();
+        walker.next_batch(&mut batch);
+
+        let beta = *GLV_BETA;
+        let simd = keccak_x8::simd_available();
+        let mut msgs = [[0u8; 64]; 8];
+        let mut tags = [(0usize, 0u8); 8];
+        let mut hashes = [[0u8; 32]; 8];
+
+        let mut candidates = batch.iter().enumerate().flat_map(|(i, point)| {
+            glv_pubkey_coords(point, &beta).map(|(x, y, which)| (i, x, y, which))
+        });
+        for _ in 0..ec_walk::BATCH * GLV_PER_POINT as usize / 8 {
+            for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
+                let (i, x, y, which) = candidates.next().expect("candidates");
+                msg[..32].copy_from_slice(&x);
+                msg[32..].copy_from_slice(&y);
+                *tag = (i, which);
+            }
+            keccak256_x8(&msgs, &mut hashes, simd);
+            for (hash, &(i, which)) in hashes.iter().zip(&tags) {
+                let addr_bytes = &hash[12..];
+                let recovered = recover_glv_scalar(&base, i as u64, which);
+                let nz = NonZeroScalar::new(recovered).expect("nonzero");
+                let wallet = SimpleWallet::new(SecretKey::from(nz));
+                assert_eq!(
+                    wallet.address.as_slice(),
+                    addr_bytes,
+                    "mismatch i={i} which={which}"
+                );
+            }
+        }
     }
 }
