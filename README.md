@@ -4,7 +4,7 @@ Ethereum wallet generator with pattern matching.
 
 ## Build
 
-Requires **Rust 1.98+** and **x86_64** (Intel/AMD; uses `keccak-asm`).
+Requires **Rust 1.100+** and **x86_64** (Intel/AMD; uses `keccak-asm`).
 
 ```bash
 cargo build --release

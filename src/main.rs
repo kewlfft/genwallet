@@ -4,7 +4,7 @@ compile_error!("genwallet requires x86_64 (keccak-asm)");
 #[cfg(feature = "mnemonic")]
 use bip32::XPrv;
 #[cfg(feature = "mnemonic")]
-use bip39::{Language, Mnemonic, WordCount};
+use bip39::Mnemonic;
 use k256::{AffinePoint, FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::hazmat::FieldArithmetic;
@@ -81,8 +81,10 @@ fn recover_glv_scalar(base: &Scalar, offset: u64, which: u8) -> Scalar {
 }
 
 #[inline(always)]
-fn address_from_keccak(hash: &[u8; 32]) -> [u8; 20] {
-    hash[12..].try_into().expect("keccak digest is 32 bytes")
+fn address_from_keccak(hash: impl AsRef<[u8]>) -> [u8; 20] {
+    hash.as_ref()[12..32]
+        .try_into()
+        .expect("keccak digest is 32 bytes")
 }
 
 /// Six (x‖y) pubkey encodings: ±P, ±φ(P), ±φ²(P) via β·x (no field inversion).
@@ -116,14 +118,15 @@ struct SimpleWallet {
 
 impl SimpleWallet {
     fn new(private_key: SecretKey) -> Self {
-        let point = private_key.public_key().as_affine();
+        let public_key = private_key.public_key();
+        let point = public_key.as_affine();
         let mut hasher = Keccak256::new();
         hasher.update(point.x());
         hasher.update(point.y());
         let hash = hasher.finalize();
         Self {
             private_key,
-            address: address_from_keccak(&hash.into()),
+            address: address_from_keccak(hash),
         }
     }
 
@@ -131,7 +134,7 @@ impl SimpleWallet {
     fn from_mnemonic(mnemonic: &Mnemonic) -> Result<Self, Box<dyn std::error::Error>> {
         let seed = mnemonic.to_seed("");
         let xprv = XPrv::derive_from_path(&seed, &ETH_DERIVATION_PATH)?;
-        Ok(Self::new(xprv.private_key().clone()))
+        Ok(Self::new(SecretKey::from(xprv.private_key())))
     }
 
     fn to_bytes(&self) -> [u8; 32] {
@@ -185,10 +188,10 @@ fn redact_private_key(private_key: &str) -> String {
 fn save_encrypted_wallet(
     wallet: &SimpleWallet,
     password: &str,
-    output_dir: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+    output_dir: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let addr = hex::encode(wallet.address);
-    let file_path = Path::new(output_dir).join(format!("{}.json", addr));
+    let file_path = output_dir.join(format!("{addr}.json"));
     let private_key_bytes = wallet.to_bytes();
 
     let mut rng = rand::rng();
@@ -241,20 +244,20 @@ fn save_encrypted_wallet(
     });
 
     fs::write(&file_path, serde_json::to_string_pretty(&keystore)?)?;
-    Ok(file_path.display().to_string())
+    Ok(file_path)
 }
 
 /// Claim a result slot, encrypt/save, and report. Returns `true` when this worker should stop.
 fn claim_and_save(
     wallet: &SimpleWallet,
     password: &str,
-    output_dir: &str,
+    output_dir: &Path,
     pb: &ProgressBar,
     found_count: &AtomicUsize,
     saved_count: &AtomicUsize,
     args_count: usize,
     show_key: bool,
-    #[cfg(feature = "mnemonic")] mnemonic: Option<&str>,
+    #[cfg(feature = "mnemonic")] mnemonic: Option<&Mnemonic>,
 ) -> bool {
     let idx = found_count.fetch_add(1, Ordering::AcqRel);
     if idx >= args_count {
@@ -268,22 +271,22 @@ fn claim_and_save(
                 println!("Address:    0x{}", hex::encode(wallet.address));
                 let pk = hex::encode(wallet.to_bytes());
                 if show_key {
-                    println!("PrivateKey: {}", pk);
+                    println!("PrivateKey: {pk}");
                 } else {
                     println!("PrivateKey: {}", redact_private_key(&pk));
                 }
                 #[cfg(feature = "mnemonic")]
                 if let Some(m) = mnemonic {
-                    println!("Mnemonic:   {}", m);
+                    println!("Mnemonic:   {m}");
                 }
-                println!("Saved to:   {}", path);
+                println!("Saved to:   {}", path.display());
                 println!("---");
             });
             saved_count.fetch_add(1, Ordering::Relaxed);
             false
         }
         Err(e) => {
-            pb.suspend(|| eprintln!("Error: {}", e));
+            pb.suspend(|| eprintln!("Error: {e}"));
             false
         }
     }
@@ -369,18 +372,18 @@ fn format_eta(secs: f64) -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    let output_dir = args.output_dir.unwrap_or_else(|| {
-        dirs::cache_dir()
-            .map(|p| p.join("genwallet").to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/tmp/genwallet".to_string())
-    });
+    (args.count > 0).ok_or("Number of wallets must be greater than 0")?;
+    (args.start_pattern.len() <= 40 && args.end_pattern.len() <= 40)
+        .ok_or("Pattern length cannot exceed 40 characters")?;
 
-    if args.count == 0 {
-        return Err("Number of wallets must be greater than 0".into());
-    }
-    if args.start_pattern.len() > 40 || args.end_pattern.len() > 40 {
-        return Err("Pattern length cannot exceed 40 characters".into());
-    }
+    let output_dir = args.output_dir.map_or_else(
+        || {
+            dirs::cache_dir()
+                .map(|p| p.join("genwallet"))
+                .unwrap_or_else(|| PathBuf::from("/tmp/genwallet"))
+        },
+        PathBuf::from,
+    );
 
     fs::create_dir_all(&output_dir)?;
 
@@ -389,34 +392,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start_nybbles = Arc::<[u8]>::from(hex_to_nybbles(&pattern_start));
     let end_nybbles = Arc::<[u8]>::from(hex_to_nybbles(&pattern_end));
 
-    let fast_fail_byte = if start_nybbles.len() >= 2 {
-        Some((start_nybbles[0] << 4) | start_nybbles[1])
-    } else {
-        None
-    };
+    let fast_fail_byte = (start_nybbles.len() >= 2)
+        .then(|| (start_nybbles[0] << 4) | start_nybbles[1]);
 
     let pattern_difficulty =
         16.0_f64.powi((pattern_start.len() + pattern_end.len()) as i32);
 
-    let thread_count = args.threads.unwrap_or_else(|| {
-        thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    });
+    let thread_count = args.threads.map_or_else(
+        || {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        },
+        |n| n,
+    );
 
-    let password = if let Some(pw) = args.password {
-        pw
-    } else if args.ask_password {
-        prompt_password("Enter password to encrypt wallets: ")?
-    } else {
-        let random_password = Alphanumeric.sample_string(&mut rand::rng(), 16);
-        println!("Generated random password: {}", random_password);
-        random_password
+    let password = match (args.password, args.ask_password) {
+        (Some(pw), _) => pw,
+        (None, true) => prompt_password("Enter password to encrypt wallets: ")?,
+        (None, false) => {
+            let random_password = Alphanumeric.sample_string(&mut rand::rng(), 16);
+            println!("Generated random password: {random_password}");
+            random_password
+        }
     };
 
     println!(
-        "Searching for {} wallet(s) with address starting with '{}' and ending with '{}' using {} threads",
-        args.count, pattern_start, pattern_end, thread_count
+        "Searching for {} wallet(s) with address starting with '{pattern_start}' and ending with '{pattern_end}' using {thread_count} threads",
+        args.count
     );
 
     let found_count = Arc::new(AtomicUsize::new(0));
@@ -533,29 +536,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 #[cfg(feature = "mnemonic")]
                 if args_show_mnemonic {
+                    // 16 bytes → BIP39 12-word mnemonic (WordCount::Words12).
                     let mut entropy = [0u8; 16];
                     rng.fill_bytes(&mut entropy);
-                    if let Ok(mnemonic) = Mnemonic::from_entropy(&entropy) {
-                        if let Ok(wallet) = SimpleWallet::from_mnemonic(&mnemonic) {
-                            if match_prefix_suffix_bytes(
-                                &wallet.address,
-                                &start_nybbles,
-                                &end_nybbles,
-                                fast_fail_byte,
-                            ) && claim_and_save(
-                                &wallet,
-                                &password,
-                                &output_dir,
-                                &pb,
-                                &found_count,
-                                &saved_count,
-                                args_count,
-                                true,
-                                Some(&mnemonic.to_string()),
-                            ) {
-                                break;
-                            }
-                        }
+                    if let Ok(mnemonic) = Mnemonic::from_entropy(&entropy)
+                        && let Ok(wallet) = SimpleWallet::from_mnemonic(&mnemonic)
+                        && match_prefix_suffix_bytes(
+                            &wallet.address,
+                            &start_nybbles,
+                            &end_nybbles,
+                            fast_fail_byte,
+                        )
+                        && claim_and_save(
+                            &wallet,
+                            &password,
+                            &output_dir,
+                            &pb,
+                            &found_count,
+                            &saved_count,
+                            args_count,
+                            true,
+                            Some(&mnemonic),
+                        )
+                    {
+                        break;
                     }
                     local_steps += 1;
                     continue;
@@ -656,9 +660,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rate.algebraic_div(1_000.0)
     );
     if args.count > 1 {
-        println!("All wallets saved to: {}", output_dir);
+        println!("All wallets saved to: {}", output_dir.display());
     }
-    println!("\nTotal time: {:.2?}", elapsed);
+    println!("\nTotal time: {elapsed:.2?}");
 
     Ok(())
 }
@@ -671,10 +675,7 @@ mod glv_tests {
         let mut hasher = Keccak256::new();
         hasher.update(x);
         hasher.update(y);
-        let hash = hasher.finalize();
-        let mut addr = [0u8; 20];
-        addr.copy_from_slice(&hash[12..]);
-        addr
+        address_from_keccak(hasher.finalize())
     }
 
     #[test]
@@ -698,15 +699,35 @@ mod glv_tests {
     }
 
     #[test]
-    fn rust198_num_buffer_format_into() {
+    fn rust_num_buffer_format_into() {
         let mut buf = NumBuffer::new();
         assert_eq!(1_234_567u64.format_into(&mut buf), "1234567");
     }
 
     #[test]
-    fn rust198_algebraic_float_ops() {
+    fn rust_algebraic_float_ops() {
         let rate = 10.0_f64.algebraic_div(2.0);
         let eta = rate.algebraic_mul(100.0);
         assert!(rate > 0.0 && eta > 0.0);
+    }
+
+    #[test]
+    fn rust_bool_ok_or() {
+        assert_eq!((true).ok_or("err"), Ok(()));
+        assert_eq!((false).ok_or("err"), Err("err"));
+    }
+
+    #[test]
+    fn pathbuf_into_string() {
+        let p = PathBuf::from("/tmp/genwallet");
+        assert_eq!(p.into_string().unwrap(), "/tmp/genwallet");
+    }
+
+    #[cfg(feature = "mnemonic")]
+    #[test]
+    fn bip44_path_derives_secret_key() {
+        let mnemonic = Mnemonic::from_entropy(&[0u8; 16]).expect("entropy");
+        let wallet = SimpleWallet::from_mnemonic(&mnemonic).expect("derive");
+        assert_ne!(wallet.address, [0u8; 20]);
     }
 }
