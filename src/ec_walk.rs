@@ -1,0 +1,164 @@
+//! Sequential secp256k1 point walk in affine coordinates with one batched inversion.
+//!
+//! A batch covers `start + i·G` for `i in 0..BATCH`. It is built around the centre
+//! `C = start + HALF·G` as `C ± j·G` from a precomputed affine table of `j·G`.
+//! `C + jG` and `C − jG` share the denominator `x_j − x_C`, so the batch needs
+//! `HALF + 1` inversions (the extra one steps the centre by `BATCH·G`). They are
+//! folded into one field inversion with Montgomery's trick.
+//!
+//! Field magnitudes follow k256's lazy-reduction rules: `mul`/`square` take inputs of
+//! magnitude ≤ 8 and return magnitude 1, and negation assumes magnitude 1. Debug
+//! builds assert these.
+
+use std::sync::LazyLock;
+
+use k256::elliptic_curve::ff::PrimeField;
+use k256::elliptic_curve::hazmat::FieldArithmetic;
+use k256::elliptic_curve::point::{AffineCoordinates, BatchNormalize};
+use k256::{AffinePoint, ProjectivePoint, Secp256k1};
+
+pub type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
+
+/// Points per batch.
+pub const BATCH: usize = 2048;
+const HALF: usize = BATCH / 2;
+
+/// Affine point with normalized coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Affine {
+    pub x: FieldElement,
+    pub y: FieldElement,
+}
+
+impl Affine {
+    const ZERO: Self = Self { x: FieldElement::ZERO, y: FieldElement::ZERO };
+
+    /// `p` must not be the identity.
+    pub fn from_point(p: &AffinePoint) -> Self {
+        Self {
+            x: FieldElement::from_repr(p.x()).expect("affine x in field"),
+            y: FieldElement::from_repr(p.y()).expect("affine y in field"),
+        }
+    }
+}
+
+/// `TABLE[j-1] = j·G` for `j in 1..=HALF`, and `TABLE[HALF] = BATCH·G`.
+static TABLE: LazyLock<Box<[Affine]>> = LazyLock::new(|| {
+    let mut pts = Vec::with_capacity(HALF + 1);
+    let mut p = ProjectivePoint::GENERATOR;
+    for _ in 0..HALF {
+        pts.push(p);
+        p += AffinePoint::GENERATOR;
+    }
+    pts.push(ProjectivePoint::GENERATOR * k256::Scalar::from(BATCH as u64));
+    <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(pts.as_slice())
+        .iter()
+        .map(Affine::from_point)
+        .collect()
+});
+
+/// `a + b` for `a ≠ ±b`, given `inv = 1 / (b.x − a.x)` and `b_y = ±b.y`.
+#[inline(always)]
+fn add_with_inv(a: &Affine, b_x: &FieldElement, b_y: &FieldElement, inv: &FieldElement) -> Affine {
+    // λ = (b_y − a_y) / (b_x − a_x); b_y has magnitude ≤ 2, so b_y − a_y has magnitude ≤ 4.
+    let lambda = (*b_y - a.y) * inv;
+    // x3 = λ² − a_x − b_x
+    let x = (lambda.square() - a.x - b_x).normalize();
+    // y3 = λ·(a_x − x3) − a_y
+    let y = (lambda * (a.x - x) - a.y).normalize();
+    Affine { x, y }
+}
+
+/// Walks `start, start + G, start + 2G, …` one batch at a time.
+pub struct Walker {
+    center: Affine,
+    table: &'static [Affine],
+    /// Inverses of `x_j − x_C`, reused across batches.
+    inv: Box<[FieldElement]>,
+}
+
+impl Walker {
+    /// The first batch begins at `start` (offset 0).
+    pub fn new(start: &ProjectivePoint) -> Self {
+        let center = (*start + ProjectivePoint::GENERATOR * k256::Scalar::from(HALF as u64)).to_affine();
+        Self {
+            center: Affine::from_point(&center),
+            table: &TABLE,
+            inv: vec![FieldElement::ZERO; HALF + 1].into_boxed_slice(),
+        }
+    }
+
+    /// Writes `start + (k·BATCH + i)·G` into `out[i]` for the k-th call (k from 0),
+    /// then advances to the next batch.
+    pub fn next_batch(&mut self, out: &mut [Affine; BATCH]) {
+        let c = self.center;
+        let table = self.table;
+        let inv = &mut self.inv;
+
+        // Montgomery batch inversion of d_j = x_j − x_C. inv[j] holds the prefix product first.
+        let mut acc = FieldElement::ONE;
+        for (slot, q) in inv.iter_mut().zip(table.iter()) {
+            *slot = acc;
+            acc = acc * (q.x - c.x);
+        }
+        // Zero only if C = ±jG for some j ≤ BATCH: a random 256-bit key hits this with
+        // probability ~2^-245.
+        let mut acc_inv = acc
+            .invert_vartime()
+            .into_option()
+            .expect("walk point collided with a small multiple of G");
+        for (slot, q) in inv.iter_mut().zip(table.iter()).rev() {
+            let d = q.x - c.x;
+            *slot = *slot * acc_inv;
+            acc_inv = acc_inv * d;
+        }
+
+        out[HALF] = c;
+        for j in 1..=HALF {
+            let q = &table[j - 1];
+            let inv_j = &inv[j - 1];
+            if j < HALF {
+                out[HALF + j] = add_with_inv(&c, &q.x, &q.y, inv_j);
+            }
+            out[HALF - j] = add_with_inv(&c, &q.x, &(-q.y), inv_j);
+        }
+
+        let step = &table[HALF];
+        self.center = add_with_inv(&c, &step.x, &step.y, &inv[HALF]);
+    }
+
+    pub fn new_batch_buffer() -> Box<[Affine; BATCH]> {
+        vec![Affine::ZERO; BATCH]
+            .into_boxed_slice()
+            .try_into()
+            .expect("BATCH elements")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k256::Scalar;
+
+    #[test]
+    fn walk_matches_scalar_multiplication() {
+        let k0 = Scalar::from(0x1234_5678_9abc_def0u64) * Scalar::from(0xfedc_ba98_7654_3210u64);
+        let start = ProjectivePoint::GENERATOR * k0;
+        let mut walker = Walker::new(&start);
+        let mut out = Walker::new_batch_buffer();
+        for batch in 0..3u64 {
+            walker.next_batch(&mut out);
+            for i in [0usize, 1, 2, HALF - 1, HALF, HALF + 1, BATCH - 2, BATCH - 1] {
+                let k = k0 + Scalar::from(batch * BATCH as u64 + i as u64);
+                let want = Affine::from_point(&(ProjectivePoint::GENERATOR * k).to_affine());
+                assert_eq!(out[i], want, "batch {batch} index {i}");
+            }
+        }
+        // Every point in the last batch, against a projective walk.
+        let mut p = start + ProjectivePoint::GENERATOR * Scalar::from(2 * BATCH as u64);
+        for (i, got) in out.iter().enumerate() {
+            assert_eq!(*got, Affine::from_point(&p.to_affine()), "index {i}");
+            p += AffinePoint::GENERATOR;
+        }
+    }
+}

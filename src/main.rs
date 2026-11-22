@@ -5,10 +5,9 @@ compile_error!("genwallet requires x86_64 (keccak-asm)");
 use bip32::XPrv;
 #[cfg(feature = "mnemonic")]
 use bip39::Mnemonic;
-use k256::{AffinePoint, FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, Secp256k1, SecretKey};
+use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
 use k256::elliptic_curve::ff::PrimeField;
-use k256::elliptic_curve::hazmat::FieldArithmetic;
-use k256::elliptic_curve::point::{AffineCoordinates, BatchNormalize};
+use k256::elliptic_curve::point::AffineCoordinates;
 
 use rand::distr::{Alphanumeric, SampleString};
 use rand::rngs::StdRng;
@@ -30,7 +29,9 @@ use std::thread;
 use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
+mod ec_walk;
 mod keccak_x8;
+use ec_walk::{Affine, FieldElement, Walker};
 use keccak_x8::keccak256_x8;
 
 /// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
@@ -45,7 +46,6 @@ static ETH_DERIVATION_PATH: LazyLock<bip32::DerivationPath> = LazyLock::new(|| {
 /// Each walked point yields 6 address candidates: ±P, ±φ(P), ±φ²(P).
 const GLV_PER_POINT: u64 = 6;
 
-type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
 /// Big-endian λ bytes (cube root of unity in the scalar field).
 const GLV_LAMBDA_BYTES: [u8; 32] = [
@@ -92,18 +92,13 @@ fn address_from_keccak(hash: impl AsRef<[u8]>) -> [u8; 20] {
 
 /// Six (x‖y) pubkey encodings: ±P, ±φ(P), ±φ²(P) via β·x (no field inversion).
 #[inline(always)]
-fn glv_pubkey_coords(
-    point: &AffinePoint,
-    beta: &FieldElement,
-) -> [(FieldBytes, FieldBytes, u8); 6] {
-    let x = point.x();
-    let y = point.y();
-    let y_fe = FieldElement::from_repr(y).expect("affine y in field");
-    let y_neg = (-y_fe).to_repr();
-    let x_fe = FieldElement::from_repr(x).expect("affine x in field");
-    let x_phi = x_fe * beta;
-    let x_phi2 = (x_phi * beta).to_repr();
-    let x_phi = x_phi.to_repr();
+fn glv_pubkey_coords(point: &Affine, beta: &FieldElement) -> [(FieldBytes, FieldBytes, u8); 6] {
+    let x = point.x.to_bytes();
+    let y = point.y.to_bytes();
+    let y_neg = (-point.y).to_bytes();
+    let x_phi = point.x * beta;
+    let x_phi2 = (x_phi * beta).to_bytes();
+    let x_phi = x_phi.to_bytes();
     [
         (x, y, 0),
         (x, y_neg, 1),
@@ -512,18 +507,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let initial_sk = SecretKey::from_slice(&private_key_bytes).unwrap_or_else(|_| {
                 SecretKey::from_slice(&[1u8; 32]).unwrap()
             });
-            let mut current_point = ProjectivePoint::from(initial_sk.public_key());
+            let mut walker = Walker::new(&ProjectivePoint::from(initial_sk.public_key()));
+            let mut affine_points = Walker::new_batch_buffer();
             let simd = keccak_x8::simd_available();
             let mut msgs = [[0u8; 64]; 8];
             let mut tags = [(0usize, 0u8); 8];
             let mut hashes = [[0u8; 32]; 8];
 
             let mut local_steps: u64 = 0;
-            const BATCH_SIZE: usize = 2048;
+            const BATCH_SIZE: usize = ec_walk::BATCH;
             const REPORT_BATCH_SIZE: u64 = 262_144;
 
-            let g_affine = AffinePoint::GENERATOR;
-            let mut batch_points = [ProjectivePoint::IDENTITY; BATCH_SIZE];
             let base_scalar = *initial_sk.to_nonzero_scalar().as_ref();
             let beta = *GLV_BETA;
 
@@ -571,14 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
-                let mut p = current_point;
-                for slot in &mut batch_points {
-                    *slot = p;
-                    p += g_affine;
-                }
-
-                let affine_points =
-                    <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(&batch_points);
+                walker.next_batch(&mut affine_points);
 
                 // 6 candidates per point, hashed 8 at a time; BATCH_SIZE * 6 is a multiple of 8.
                 const _: () = assert!(BATCH_SIZE * GLV_PER_POINT as usize % 8 == 0);
@@ -644,7 +631,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                current_point = p;
                 local_steps += BATCH_SIZE as u64;
             }
         }));
@@ -699,7 +685,7 @@ mod glv_tests {
         let base = Scalar::from(0xDEAD_BEEFu64);
         let offset = 42u64;
         let k = base + Scalar::from(offset);
-        let point = (ProjectivePoint::GENERATOR * k).to_affine();
+        let point = Affine::from_point(&(ProjectivePoint::GENERATOR * k).to_affine());
 
         for (x, y, which) in glv_pubkey_coords(&point, &GLV_BETA) {
             let hashed = addr_from_xy(&x, &y);

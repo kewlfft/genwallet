@@ -17,6 +17,9 @@ use keccak_asm::{Digest, Keccak256};
 #[path = "../src/keccak_x8.rs"]
 #[allow(unused_imports)] // its #[cfg(test)] module is inert under harness = false
 mod keccak_x8;
+#[path = "../src/ec_walk.rs"]
+#[allow(unused_imports, dead_code)]
+mod ec_walk;
 
 type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
@@ -339,6 +342,77 @@ fn run_x8(batch_size: usize, simd: bool) -> (u64, f64) {
     (total, total as f64 / start.elapsed().as_secs_f64())
 }
 
+#[inline(always)]
+fn glv_coords_walk(point: &ec_walk::Affine, beta: &FieldElement) -> [(FieldBytes, FieldBytes, u8); 6] {
+    let x = point.x.to_bytes();
+    let y = point.y.to_bytes();
+    let y_neg = (-point.y).to_bytes();
+    let x_phi = point.x * beta;
+    let x_phi2 = (x_phi * beta).to_bytes();
+    let x_phi = x_phi.to_bytes();
+    [
+        (x, y, 0),
+        (x, y_neg, 1),
+        (x_phi, y, 2),
+        (x_phi, y_neg, 3),
+        (x_phi2, y, 4),
+        (x_phi2, y_neg, 5),
+    ]
+}
+
+/// Mirrors main.rs since 0.8.x: affine ±jG walk with one batched inversion + 8-way keccak.
+fn run_walk(simd: bool) -> (u64, f64) {
+    let batch_size = ec_walk::BATCH;
+    let mut start = ProjectivePoint::GENERATOR;
+    for _ in 0..97 {
+        start += AffinePoint::GENERATOR;
+    }
+    let mut walker = ec_walk::Walker::new(&start);
+    let mut affines = ec_walk::Walker::new_batch_buffer();
+    let beta = *GLV_BETA;
+    let base = Scalar::from(0x1234_5678u64);
+    let mut msgs = [[0u8; 64]; 8];
+    let mut tags = [(0usize, 0u8); 8];
+    let mut hashes = [[0u8; 32]; 8];
+    let end_empty: [u8; 0] = [];
+
+    let mut step = || -> u64 {
+        walker.next_batch(&mut affines);
+        let mut candidates = affines.iter().enumerate().flat_map(|(i, point)| {
+            glv_coords_walk(point, &beta).map(|(x, y, which)| (i, x, y, which))
+        });
+        let mut addrs = 0u64;
+        for _ in 0..batch_size * GLV_PER_POINT as usize / 8 {
+            for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
+                let (i, x, y, which) = candidates.next().unwrap();
+                msg[..32].copy_from_slice(&x);
+                msg[32..].copy_from_slice(&y);
+                *tag = (i, which);
+            }
+            keccak_x8::keccak256_x8(&msgs, &mut hashes, simd);
+            for (hash, &(i, which)) in hashes.iter().zip(&tags) {
+                if match_nybbles(&hash[12..], &START_DEAD, &end_empty, Some(FAST_DEAD)) {
+                    black_box(recover_match(&base, i as u64, which));
+                }
+                addrs += 1;
+            }
+        }
+        addrs
+    };
+
+    let warm_deadline = Instant::now() + WARMUP;
+    while Instant::now() < warm_deadline {
+        step();
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    let deadline = start + MEASURE;
+    while Instant::now() < deadline {
+        total += step();
+    }
+    (total, total as f64 / start.elapsed().as_secs_f64())
+}
+
 fn row(label: &str, addrs: u64, rate: f64, baseline: f64) {
     let mult = rate / baseline;
     println!(
@@ -396,6 +470,12 @@ fn main() {
     }
     let (af, rf) = run_x8(2048, false);
     row("x8 fallback (keccak-asm)", af, rf, r0);
+    if keccak_x8::simd_available() {
+        let (aw, rw) = run_walk(true);
+        row("affine walk + x8 avx512", aw, rw, r0);
+    }
+    let (awf, rwf) = run_walk(false);
+    row("affine walk + keccak-asm", awf, rwf, r0);
 
     println!();
     println!("-- batch size (asm-reset) --");
