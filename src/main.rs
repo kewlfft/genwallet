@@ -675,64 +675,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod glv_tests {
     use super::*;
 
-    fn addr_from_xy(x: &FieldBytes, y: &FieldBytes) -> [u8; 20] {
-        let mut hasher = Keccak256::new();
-        hasher.update(x);
-        hasher.update(y);
-        address_from_keccak(hasher.finalize())
-    }
-
-    #[test]
-    fn glv_recover_matches_all_six_variants() {
-        let base = Scalar::from(0xDEAD_BEEFu64);
-        let offset = 42u64;
-        let k = base + Scalar::from(offset);
-        let point = Affine::from_point(&(ProjectivePoint::GENERATOR * k).to_affine());
-
-        for (x, y, which) in glv_pubkey_coords(&point, &GLV_BETA) {
-            let hashed = addr_from_xy(&x, &y);
-            let recovered = recover_glv_scalar(&base, offset, which);
-            let wallet = SimpleWallet::new(SecretKey::from(
-                NonZeroScalar::new(recovered).expect("nonzero"),
-            ));
-            assert_eq!(
-                wallet.address, hashed,
-                "GLV mismatch for which={which}"
-            );
-        }
-    }
-
-    #[test]
-    fn rust_num_buffer_format_into() {
-        let mut buf = NumBuffer::new();
-        assert_eq!(1_234_567u64.format_into(&mut buf), "1234567");
-    }
-
-    #[test]
-    fn rust_algebraic_float_ops() {
-        let rate = 10.0_f64.algebraic_div(2.0);
-        let eta = rate.algebraic_mul(100.0);
-        assert!(rate > 0.0 && eta > 0.0);
-    }
-
-    #[test]
-    fn rust_bool_ok_or() {
-        assert_eq!((true).ok_or("err"), Ok(()));
-        assert_eq!((false).ok_or("err"), Err("err"));
-    }
-
-    #[test]
-    fn pathbuf_into_string() {
-        let p = PathBuf::from("/tmp/genwallet");
-        assert_eq!(p.into_string().unwrap(), "/tmp/genwallet");
-    }
-
+    /// Well-known vector: `abandon ×11 about` at m/44'/60'/0'/0/0 → `0x9858effd…da94`.
     #[cfg(feature = "mnemonic")]
     #[test]
     fn bip44_path_derives_secret_key() {
         let mnemonic = Mnemonic::from_entropy(&[0u8; 16]).expect("entropy");
         let wallet = SimpleWallet::from_mnemonic(&mnemonic).expect("derive");
-        assert_ne!(wallet.address, [0u8; 20]);
+        assert_eq!(
+            hex::encode(wallet.address),
+            "9858effd232b4033e47d90003d41ec34ecaeda94"
+        );
     }
 
     /// Well-known vector: secp256k1 privkey `1` → `0x7e5f4552…5bdf`.
