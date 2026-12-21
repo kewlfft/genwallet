@@ -4,7 +4,7 @@ Ethereum wallet generator with pattern matching.
 
 ## Build
 
-Requires **Rust 1.100+** and **x86_64** (Intel/AMD; uses `keccak-asm`).
+Requires **Rust 1.100+** and **x86_64 with AVX2** (Intel Haswell / AMD Excavator or newer). Build on the machine that runs it: `.cargo/config.toml` sets `target-cpu=native`, and AVX-512 (IFMA) CPUs get faster code paths.
 
 ```bash
 cargo build --release

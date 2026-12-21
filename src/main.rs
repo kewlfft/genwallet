@@ -1,5 +1,5 @@
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("genwallet requires x86_64 (keccak-asm)");
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+compile_error!("genwallet requires x86_64 with AVX2 (Intel Haswell / AMD Excavator or newer), built with target-cpu=native");
 
 #[cfg(feature = "mnemonic")]
 use bip32::XPrv;
@@ -30,8 +30,10 @@ use std::thread;
 use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
-// `ifma` (set by build.rs): the target has AVX-512 IFMA + BW, so the walk runs 8 lanes on
-// `ifma_walk`; otherwise one scalar walk on `ec_walk` + `glv`.
+// The build target picks the hot path (AVX2 is required, see above). `ifma` (set by
+// build.rs): AVX-512 IFMA + BW, so the walk runs 8 lanes on `ifma_walk`; otherwise (AVX2
+// or AVX-512 without IFMA) one scalar walk on `ec_walk` + `glv`. `keccak_x8` hashes on
+// AVX-512F when present, else AVX2.
 #[cfg_attr(ifma, allow(dead_code))]
 mod ec_walk;
 #[cfg_attr(ifma, allow(dead_code))]
@@ -552,14 +554,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             const WALK_ADDRS_PER_STEP: u64 = ifma_walk::LANES as u64 * GLV_PER_POINT;
 
             #[cfg(not(ifma))]
-            let (base, mut walker, mut affine_points, beta, simd, mut lanes, mut hashes) = {
+            let (base, mut walker, mut affine_points, beta, mut lanes, mut hashes) = {
                 let base = random_scalar(&mut rng);
                 (
                     base,
                     Walker::new(&(ProjectivePoint::GENERATOR * base)),
                     Walker::new_batch_buffer(),
                     *glv::BETA,
-                    keccak_x8::simd_available(),
                     [[[0u64; 8]; 8]; BATCHES_PER_FILL],
                     [[0u8; 32]; 8],
                 )
@@ -636,7 +637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for (group, points) in affine_points.chunks_exact(POINTS_PER_FILL).enumerate() {
                         fill_lanes(points, &beta, &mut lanes);
                         for (batch, batch_lanes) in lanes.iter().enumerate() {
-                            keccak256_x8(batch_lanes, &mut hashes, simd);
+                            keccak256_x8(batch_lanes, &mut hashes);
                             for (m, hash) in hashes.iter().enumerate() {
                                 let addr = &hash[12..];
                                 if !is_match(addr) {
@@ -740,27 +741,20 @@ mod glv_tests {
         for (group, points) in batch.chunks_exact(POINTS_PER_FILL).enumerate() {
             fill_lanes(points, &beta, &mut lanes);
             for (b, batch_lanes) in lanes.iter().enumerate() {
-                // AVX-512 (when present) on every group; the keccak-asm fallback on the first few.
-                for use_simd in [true, false] {
-                    if !use_simd && group >= 4 {
-                        continue;
-                    }
-                    let simd = use_simd && keccak_x8::simd_available();
-                    keccak256_x8(batch_lanes, &mut hashes, simd);
-                    for (m, hash) in hashes.iter().enumerate() {
-                        let c = b * 8 + m;
-                        let i = group * POINTS_PER_FILL + c / glv::PER_POINT;
-                        let which = (c % glv::PER_POINT) as u8;
-                        let recovered = recover_glv_scalar(&base, i as u64, which);
-                        let nz = NonZeroScalar::new(recovered).expect("nonzero");
-                        let wallet = SimpleWallet::new(SecretKey::from(nz));
-                        assert_eq!(wallet.address.as_slice(), &hash[12..], "mismatch i={i} which={which} simd={simd}");
-                        checked += 1;
-                    }
+                keccak256_x8(batch_lanes, &mut hashes);
+                for (m, hash) in hashes.iter().enumerate() {
+                    let c = b * 8 + m;
+                    let i = group * POINTS_PER_FILL + c / glv::PER_POINT;
+                    let which = (c % glv::PER_POINT) as u8;
+                    let recovered = recover_glv_scalar(&base, i as u64, which);
+                    let nz = NonZeroScalar::new(recovered).expect("nonzero");
+                    let wallet = SimpleWallet::new(SecretKey::from(nz));
+                    assert_eq!(wallet.address.as_slice(), &hash[12..], "mismatch i={i} which={which}");
+                    checked += 1;
                 }
             }
         }
-        assert!(checked >= ec_walk::BATCH * glv::PER_POINT);
+        assert_eq!(checked, ec_walk::BATCH * glv::PER_POINT);
     }
 
     /// 8-lane IFMA walk → GLV hashes → recover from the lane's own base → SimpleWallet

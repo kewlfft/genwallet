@@ -1,4 +1,5 @@
 //! Sequential secp256k1 point walk in affine coordinates with one batched inversion.
+//! The search walk on targets without AVX-512 IFMA; `ifma_walk` shares its step table.
 //!
 //! A batch covers `start + i·G` for `i in 0..BATCH`. It is built around the centre
 //! `C = start + HALF·G` as `C ± j·G` from a precomputed affine table of `j·G`.

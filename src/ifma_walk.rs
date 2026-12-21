@@ -350,7 +350,7 @@ fn glv_hashes(x: &Fe, y: &Fe, beta: &Fe, out: &mut [[[u8; 32]; LANES]; glv::PER_
                 _mm512_storeu_si512(lanes[4 + k].as_mut_ptr() as *mut _, yl[k]);
             }
         }
-        keccak256_x8(&lanes, o, true);
+        keccak256_x8(&lanes, o);
     }
 }
 

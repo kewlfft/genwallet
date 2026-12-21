@@ -1,2 +1,4 @@
 [build]
+# genwallet requires AVX2 and picks its fastest paths (AVX-512, IFMA) from the build
+# target, so build on the machine that runs it.
 rustflags = ["-C", "target-cpu=native"]

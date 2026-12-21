@@ -1,4 +1,5 @@
-//! GLV address candidates, written straight into 8-way Keccak lanes.
+//! GLV address candidates, written straight into 8-way Keccak lanes (the `ec_walk` path;
+//! `ifma_walk` derives them in its own lanes).
 //!
 //! Each walked point P yields 6 pubkeys: ±P, ±φ(P), ±φ²(P), where φ(x, y) = (β·x, y).
 //! Only β·x takes a field multiplication: −y = p − y, and β²·x = −x − β·x because
