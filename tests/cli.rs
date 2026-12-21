@@ -17,6 +17,20 @@ fn out_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Found wallets are saved and every hashed match reconciles with its recovered key: a
+/// wrong walk lane, offset or GLV index shows as "GLV verify failed".
+#[test]
+fn finds_and_saves_matching_wallets() {
+    let dir = out_dir("found");
+    let out = genwallet(&["-s", "a", "-n", "2", "-p", "x", "-t", "1", "-o", dir.to_str().unwrap()]);
+    let saved = std::fs::read_dir(&dir).unwrap().count();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit {:?}: {stderr}", out.status);
+    assert!(!stderr.contains("GLV verify failed"), "{stderr}");
+    assert_eq!(saved, 2);
+}
+
 /// A found wallet whose keystore cannot be written must not be lost: the full key goes
 /// to stderr and the run fails.
 #[test]

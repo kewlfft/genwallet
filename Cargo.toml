@@ -1,6 +1,6 @@
 [package]
 name = "genwallet"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2024"
 rust-version = "1.100"
 
@@ -43,3 +43,7 @@ strip = true
 overflow-checks = false
 debug = false
 incremental = false
+
+# Keystore scrypt (n = 2^18) takes seconds unoptimized; the CLI tests save wallets.
+[profile.dev.package.scrypt]
+opt-level = 3

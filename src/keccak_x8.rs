@@ -23,6 +23,7 @@ macro_rules! chi { ($x:expr,$y:expr,$z:expr) => { _mm512_ternarylogic_epi64::<0x
 use keccak_asm::Keccak256;
 
 /// Whether the AVX-512 path can run on this CPU.
+#[cfg_attr(ifma, allow(dead_code))] // the IFMA walk implies AVX-512F
 pub fn simd_available() -> bool {
     is_x86_feature_detected!("avx512f")
 }

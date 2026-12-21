@@ -29,11 +29,20 @@ use std::thread;
 use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
+// `ifma` (set by build.rs): the target has AVX-512 IFMA + BW, so the walk runs 8 lanes on
+// `ifma_walk`; otherwise one scalar walk on `ec_walk` + `glv`.
+#[cfg_attr(ifma, allow(dead_code))]
 mod ec_walk;
+#[cfg_attr(ifma, allow(dead_code))]
 mod glv;
+#[cfg(ifma)]
+mod ifma_walk;
 mod keccak_x8;
+#[cfg(not(ifma))]
 use ec_walk::Walker;
+#[cfg(not(ifma))]
 use glv::{BATCHES_PER_FILL, POINTS_PER_FILL, fill_lanes};
+#[cfg(not(ifma))]
 use keccak_x8::keccak256_x8;
 
 /// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
@@ -282,6 +291,17 @@ fn claim_and_save(
     }
 }
 
+/// Uniform key in (0, n): rejection resamples (~2^-128 odds), never a fixed fallback key.
+fn random_scalar(rng: &mut impl Rng) -> Scalar {
+    loop {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        if let Ok(sk) = SecretKey::from_slice(&bytes) {
+            return *sk.to_nonzero_scalar().as_ref();
+        }
+    }
+}
+
 fn hex_to_nybbles(hex_str: &str) -> Result<Vec<u8>, String> {
     hex_str
         .chars()
@@ -489,33 +509,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         handles.push(thread::spawn(move || {
             let mut rng = StdRng::from_seed(seed);
 
-            let initial_sk = loop {
-                let mut private_key_bytes = [0u8; 32];
-                rng.fill_bytes(&mut private_key_bytes);
-                if let Ok(sk) = SecretKey::from_slice(&private_key_bytes) {
-                    break sk;
+            let beta = *glv::BETA;
+            // Recovers, checks and saves the key of a matching candidate. True: stop this worker.
+            let on_match = |addr_bytes: &[u8], base: &Scalar, offset: u64, which: u8| -> bool {
+                let matched_scalar = recover_glv_scalar(base, offset, which);
+                let Some(nz) = Option::<NonZeroScalar>::from(NonZeroScalar::new(matched_scalar)) else {
+                    return false;
+                };
+                let wallet = SimpleWallet::new(SecretKey::from(nz));
+
+                // Always reconcile: hashed walk coords must match the recovered key's
+                // address before we treat this as a vanity hit (release included).
+                if wallet.address.as_slice() != addr_bytes {
+                    pb.suspend(|| {
+                        eprintln!(
+                            "GLV verify failed (which={which}): hashed 0x{} vs key 0x{}",
+                            hex::encode(addr_bytes),
+                            hex::encode(wallet.address)
+                        );
+                    });
+                    return false;
                 }
-                // Rejected (~2^-256): not in (0, n). Resample — never fall back to a fixed key.
+
+                claim_and_save(
+                    &wallet,
+                    &password,
+                    &output_dir,
+                    &pb,
+                    &found_count,
+                    &saved_count,
+                    args_count,
+                    args_show_key,
+                    #[cfg(feature = "mnemonic")]
+                    None,
+                )
             };
-            let mut walker = Walker::new(&ProjectivePoint::from(initial_sk.public_key()));
-            let mut affine_points = Walker::new_batch_buffer();
-            let simd = keccak_x8::simd_available();
-            let mut lanes = [[[0u64; 8]; 8]; BATCHES_PER_FILL];
-            let mut hashes = [[0u8; 32]; 8];
+            let is_match = |addr: &[u8]| {
+                match_prefix_suffix_bytes(addr, &start_nybbles, &end_nybbles, fast_fail_byte)
+            };
+
+            // 8 walks per thread in AVX-512 IFMA lanes, each from its own random key.
+            #[cfg(ifma)]
+            let (bases, mut walker, beta8, mut hashes) = {
+                let bases: [Scalar; ifma_walk::LANES] = core::array::from_fn(|_| random_scalar(&mut rng));
+                let starts = bases.map(|k| ProjectivePoint::GENERATOR * k);
+                let beta8 = ifma_walk::Fe::splat(&ifma_walk::limbs52(&ifma_walk::words_of(&beta)));
+                (bases, ifma_walk::Walker8::new(&starts), beta8, [[[0u8; 32]; 8]; 6])
+            };
+            #[cfg(ifma)]
+            const BATCH_SIZE: usize = ifma_walk::BATCH;
+            #[cfg(ifma)]
+            const WALK_ADDRS_PER_STEP: u64 = ifma_walk::LANES as u64 * GLV_PER_POINT;
+
+            #[cfg(not(ifma))]
+            let (base, mut walker, mut affine_points, simd, mut lanes, mut hashes) = {
+                let base = random_scalar(&mut rng);
+                (
+                    base,
+                    Walker::new(&(ProjectivePoint::GENERATOR * base)),
+                    Walker::new_batch_buffer(),
+                    keccak_x8::simd_available(),
+                    [[[0u64; 8]; 8]; BATCHES_PER_FILL],
+                    [[0u8; 32]; 8],
+                )
+            };
+            #[cfg(not(ifma))]
+            const BATCH_SIZE: usize = ec_walk::BATCH;
+            #[cfg(not(ifma))]
+            const WALK_ADDRS_PER_STEP: u64 = GLV_PER_POINT;
 
             let mut local_steps: u64 = 0;
-            const BATCH_SIZE: usize = ec_walk::BATCH;
 
-            let base_scalar = *initial_sk.to_nonzero_scalar().as_ref();
-            let beta = *glv::BETA;
-
-            // Steps between progress reports and stop checks: a mnemonic step is one slow
-            // BIP32 derivation, so it checks far more often than the walk.
+            // Steps between progress reports and stop checks (~0.1 s or less of work): a
+            // mnemonic step is one slow BIP32 derivation, so it checks far more often.
+            const WALK_REPORT_EVERY: u64 = 1_572_864 / WALK_ADDRS_PER_STEP;
+            const _: () = assert!(WALK_REPORT_EVERY % BATCH_SIZE as u64 == 0);
             #[cfg(feature = "mnemonic")]
-            let (addrs_per_step, report_every): (u64, u64) =
-                if args_show_mnemonic { (1, 256) } else { (GLV_PER_POINT, 262_144) };
+            let (addrs_per_step, report_every): (u64, u64) = if args_show_mnemonic {
+                (1, 256)
+            } else {
+                (WALK_ADDRS_PER_STEP, WALK_REPORT_EVERY)
+            };
             #[cfg(not(feature = "mnemonic"))]
-            let (addrs_per_step, report_every): (u64, u64) = (GLV_PER_POINT, 262_144);
+            let (addrs_per_step, report_every): (u64, u64) = (WALK_ADDRS_PER_STEP, WALK_REPORT_EVERY);
 
             loop {
                 if local_steps % report_every == 0 && local_steps > 0 {
@@ -524,7 +600,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                 }
-
                 #[cfg(feature = "mnemonic")]
                 if args_show_mnemonic {
                     // 16 bytes → BIP39 12-word mnemonic (WordCount::Words12).
@@ -556,63 +631,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
-                walker.next_batch(&mut affine_points);
-
-                const _: () = assert!(BATCH_SIZE % POINTS_PER_FILL == 0);
-                for (group, points) in affine_points.chunks_exact(POINTS_PER_FILL).enumerate() {
-                    fill_lanes(points, &beta, &mut lanes);
-                    for (batch, batch_lanes) in lanes.iter().enumerate() {
-                        keccak256_x8(batch_lanes, &mut hashes, simd);
-
-                        for (m, hash) in hashes.iter().enumerate() {
-                            let addr_bytes = &hash[12..];
-
-                            if !match_prefix_suffix_bytes(
-                                addr_bytes,
-                                &start_nybbles,
-                                &end_nybbles,
-                                fast_fail_byte,
-                            ) {
-                                continue;
+                #[cfg(ifma)]
+                {
+                    let mut stop = false;
+                    walker.next_batch(|i, x, y| {
+                        if stop {
+                            return;
+                        }
+                        ifma_walk::glv_hashes(x, y, &beta8, &mut hashes);
+                        for (which, lane_hashes) in hashes.iter().enumerate() {
+                            for (lane, hash) in lane_hashes.iter().enumerate() {
+                                let addr = &hash[12..];
+                                if is_match(addr)
+                                    && on_match(addr, &bases[lane], local_steps + i as u64, which as u8)
+                                {
+                                    stop = true;
+                                    return;
+                                }
                             }
+                        }
+                    });
+                    if stop {
+                        return;
+                    }
+                }
 
-                            let c = batch * 8 + m;
-                            let i = group * POINTS_PER_FILL + c / glv::PER_POINT;
-                            let which = (c % glv::PER_POINT) as u8;
-                            let offset = local_steps + i as u64;
-                            let matched_scalar = recover_glv_scalar(&base_scalar, offset, which);
-                            let Some(nz) = Option::<NonZeroScalar>::from(NonZeroScalar::new(matched_scalar))
-                            else {
-                                continue;
-                            };
-                            let wallet = SimpleWallet::new(SecretKey::from(nz));
-
-                            // Always reconcile: hashed walk coords must match the recovered key's
-                            // address before we treat this as a vanity hit (release included).
-                            if wallet.address.as_slice() != addr_bytes {
-                                pb.suspend(|| {
-                                    eprintln!(
-                                        "GLV verify failed (which={which}): hashed 0x{} vs key 0x{}",
-                                        hex::encode(addr_bytes),
-                                        hex::encode(wallet.address)
-                                    );
-                                });
-                                continue;
-                            }
-
-                            if claim_and_save(
-                                &wallet,
-                                &password,
-                                &output_dir,
-                                &pb,
-                                &found_count,
-                                &saved_count,
-                                args_count,
-                                args_show_key,
-                                #[cfg(feature = "mnemonic")]
-                                None,
-                            ) {
-                                return;
+                #[cfg(not(ifma))]
+                {
+                    walker.next_batch(&mut affine_points);
+                    const _: () = assert!(BATCH_SIZE % POINTS_PER_FILL == 0);
+                    for (group, points) in affine_points.chunks_exact(POINTS_PER_FILL).enumerate() {
+                        fill_lanes(points, &beta, &mut lanes);
+                        for (batch, batch_lanes) in lanes.iter().enumerate() {
+                            keccak256_x8(batch_lanes, &mut hashes, simd);
+                            for (m, hash) in hashes.iter().enumerate() {
+                                let addr = &hash[12..];
+                                if !is_match(addr) {
+                                    continue;
+                                }
+                                let c = batch * 8 + m;
+                                let i = group * POINTS_PER_FILL + c / glv::PER_POINT;
+                                let which = (c % glv::PER_POINT) as u8;
+                                if on_match(addr, &base, local_steps + i as u64, which) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -661,6 +723,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod glv_tests {
     use super::*;
+    use crate::ec_walk::Walker;
+    use crate::glv::{BATCHES_PER_FILL, POINTS_PER_FILL, fill_lanes};
+    use crate::keccak_x8::keccak256_x8;
 
     /// Well-known vector: `abandon ×11 about` at m/44'/60'/0'/0/0 → `0x9858effd…da94`.
     #[cfg(feature = "mnemonic")]
@@ -723,6 +788,37 @@ mod glv_tests {
             }
         }
         assert!(checked >= ec_walk::BATCH * glv::PER_POINT);
+    }
+
+    /// 8-lane IFMA walk → GLV hashes → recover from the lane's own base → SimpleWallet
+    /// address, for the first 64 points of a batch in every lane (3072 candidates).
+    #[cfg(ifma)]
+    #[test]
+    fn ifma_walk_glv_recovers_matching_address() {
+        let bases: [Scalar; ifma_walk::LANES] =
+            core::array::from_fn(|l| Scalar::from(0x1111_2222_3333_4444u64) * Scalar::from(l as u64 + 7));
+        let mut walker = ifma_walk::Walker8::new(&bases.map(|k| ProjectivePoint::GENERATOR * k));
+        let beta8 = ifma_walk::Fe::splat(&ifma_walk::limbs52(&ifma_walk::words_of(&glv::BETA)));
+        let mut hashes = [[[0u8; 32]; 8]; 6];
+        let mut checked = 0;
+        // Second batch, so the offset includes a whole batch.
+        walker.next_batch(|_, _, _| {});
+        walker.next_batch(|i, x, y| {
+            if i >= 64 {
+                return;
+            }
+            ifma_walk::glv_hashes(x, y, &beta8, &mut hashes);
+            for (which, lane_hashes) in hashes.iter().enumerate() {
+                for (lane, hash) in lane_hashes.iter().enumerate() {
+                    let offset = (ifma_walk::BATCH + i) as u64;
+                    let k = recover_glv_scalar(&bases[lane], offset, which as u8);
+                    let wallet = SimpleWallet::new(SecretKey::from(NonZeroScalar::new(k).expect("nonzero")));
+                    assert_eq!(wallet.address.as_slice(), &hash[12..], "lane {lane} i {i} which {which}");
+                    checked += 1;
+                }
+            }
+        });
+        assert_eq!(checked, 64 * 6 * ifma_walk::LANES);
     }
 
     /// Web3 keystores use AES-128-CTR with a 128-bit counter: block 2 of the key must use

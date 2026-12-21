@@ -23,6 +23,10 @@ mod ec_walk;
 #[path = "../src/glv.rs"]
 #[allow(dead_code)]
 mod glv;
+#[cfg(ifma)]
+#[path = "../src/ifma_walk.rs"]
+#[allow(dead_code, unused_imports)] // its #[cfg(test)] module is inert under harness = false
+mod ifma_walk;
 
 type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
@@ -393,6 +397,42 @@ fn run_walk(simd: bool) -> (u64, f64) {
     (total, total as f64 / start.elapsed().as_secs_f64())
 }
 
+/// Mirrors main.rs with `cfg(ifma)`: 8 walks in IFMA lanes, 6 keccak calls per point.
+#[cfg(ifma)]
+fn run_ifma() -> (u64, f64) {
+    let bases: [Scalar; ifma_walk::LANES] = core::array::from_fn(|l| Scalar::from(0x1234_5678u64 + 97 * l as u64));
+    let mut walker = ifma_walk::Walker8::new(&bases.map(|k| ProjectivePoint::GENERATOR * k));
+    let beta8 = ifma_walk::Fe::splat(&ifma_walk::limbs52(&ifma_walk::words_of(&glv::BETA)));
+    let mut hashes = [[[0u8; 32]; 8]; 6];
+    let end_empty: [u8; 0] = [];
+
+    let mut step = || -> u64 {
+        walker.next_batch(|i, x, y| {
+            ifma_walk::glv_hashes(x, y, &beta8, &mut hashes);
+            for (which, lane_hashes) in hashes.iter().enumerate() {
+                for (lane, hash) in lane_hashes.iter().enumerate() {
+                    if match_nybbles(&hash[12..], &START_DEAD, &end_empty, Some(FAST_DEAD)) {
+                        black_box(recover_match(&bases[lane], i as u64, which as u8));
+                    }
+                }
+            }
+        });
+        (ifma_walk::BATCH * ifma_walk::LANES) as u64 * GLV_PER_POINT
+    };
+
+    let warm_deadline = Instant::now() + WARMUP;
+    while Instant::now() < warm_deadline {
+        step();
+    }
+    let mut total = 0u64;
+    let start = Instant::now();
+    let deadline = start + MEASURE;
+    while Instant::now() < deadline {
+        total += step();
+    }
+    (total, total as f64 / start.elapsed().as_secs_f64())
+}
+
 fn row(label: &str, addrs: u64, rate: f64, baseline: f64) {
     let mult = rate / baseline;
     println!(
@@ -456,6 +496,11 @@ fn main() {
     }
     let (awf, rwf) = run_walk(false);
     row("affine walk + keccak-asm", awf, rwf, r0);
+    #[cfg(ifma)]
+    {
+        let (ai, ri) = run_ifma();
+        row("ifma walk ×8 + x8 avx512", ai, ri, r0);
+    }
 
     println!();
     println!("-- batch size (asm-reset) --");
