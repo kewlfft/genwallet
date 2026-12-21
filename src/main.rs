@@ -14,7 +14,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use scrypt::{scrypt, Params as ScryptParams};
 use aes::Aes128;
-use ctr::Ctr32BE;
+use ctr::Ctr128BE;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 
 use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
@@ -203,23 +203,14 @@ fn save_encrypted_wallet(
     let scrypt_params = ScryptParams::new(18, 8, 1).unwrap();
     scrypt(password.as_bytes(), &salt, &scrypt_params, &mut derived_key).unwrap();
 
-    let mut cipher = Ctr32BE::<Aes128>::new_from_slices(&derived_key[..16], &iv).unwrap();
-    let mut ciphertext = private_key_bytes;
-    cipher.apply_keystream(&mut ciphertext);
+    let ciphertext = encrypt_private_key(&derived_key[..16], &iv, private_key_bytes);
 
     let mut mac_hasher = Keccak256::new();
     mac_hasher.update(&derived_key[16..32]);
     mac_hasher.update(&ciphertext);
     let mac = mac_hasher.finalize();
 
-    let id = format!(
-        "{:x}-{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        rng.next_u64()
-    );
+    let id = keystore_id(&mut rng);
 
     let keystore = serde_json::json!({
         "version": 3,
@@ -245,7 +236,26 @@ fn save_encrypted_wallet(
     Ok(file_path)
 }
 
+/// AES-128-CTR as Web3 keystores define it: the whole 16-byte IV is the big-endian counter.
+fn encrypt_private_key(key: &[u8], iv: &[u8; 16], private_key: [u8; 32]) -> [u8; 32] {
+    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(key, iv).unwrap();
+    let mut ciphertext = private_key;
+    cipher.apply_keystream(&mut ciphertext);
+    ciphertext
+}
+
+/// Random (v4) UUID: geth and foundry refuse a keystore whose `id` is not one.
+fn keystore_id(rng: &mut impl Rng) -> String {
+    let mut b = [0u8; 16];
+    rng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
 /// Claim a result slot, encrypt/save, and report. Returns `true` when this worker should stop.
+/// A wallet that cannot be saved is printed in full to stderr so it is not lost.
 fn claim_and_save(
     wallet: &SimpleWallet,
     password: &str,
@@ -261,6 +271,7 @@ fn claim_and_save(
     if idx >= args_count {
         return true;
     }
+    let done = idx + 1 >= args_count;
 
     match save_encrypted_wallet(wallet, password, output_dir) {
         Ok(path) => {
@@ -281,22 +292,30 @@ fn claim_and_save(
                 println!("---");
             });
             saved_count.fetch_add(1, Ordering::Relaxed);
-            false
+            done
         }
         Err(e) => {
-            pb.suspend(|| eprintln!("Error: {e}"));
-            false
+            pb.suspend(|| {
+                eprintln!("\nError: could not save wallet {}: {e}", idx + 1);
+                eprintln!("Address:    0x{}", hex::encode(wallet.address));
+                eprintln!("PrivateKey: {}", hex::encode(wallet.to_bytes()));
+                #[cfg(feature = "mnemonic")]
+                if let Some(m) = mnemonic {
+                    eprintln!("Mnemonic:   {m}");
+                }
+            });
+            done
         }
     }
 }
 
-fn hex_to_nybbles(hex_str: &str) -> Vec<u8> {
+fn hex_to_nybbles(hex_str: &str) -> Result<Vec<u8>, String> {
     hex_str
-        .bytes()
-        .map(|byte| match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            _ => 0,
+        .chars()
+        .map(|c| {
+            c.to_digit(16)
+                .map(|d| d as u8)
+                .ok_or_else(|| format!("Pattern '{hex_str}' must be hex digits only (no 0x)"))
         })
         .collect()
 }
@@ -371,8 +390,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     (args.count > 0).ok_or("Number of wallets must be greater than 0")?;
-    (args.start_pattern.len() <= 40 && args.end_pattern.len() <= 40)
-        .ok_or("Pattern length cannot exceed 40 characters")?;
+    (args.threads != Some(0)).ok_or("Thread count must be greater than 0")?;
+    (args.start_pattern.len() + args.end_pattern.len() <= 40)
+        .ok_or("Start and end patterns together cannot exceed 40 characters")?;
 
     let output_dir = args.output_dir.map_or_else(
         || {
@@ -387,8 +407,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pattern_start = args.start_pattern.to_lowercase();
     let pattern_end = args.end_pattern.to_lowercase();
-    let start_nybbles = Arc::<[u8]>::from(hex_to_nybbles(&pattern_start));
-    let end_nybbles = Arc::<[u8]>::from(hex_to_nybbles(&pattern_end));
+    let start_nybbles = Arc::<[u8]>::from(hex_to_nybbles(&pattern_start)?);
+    let end_nybbles = Arc::<[u8]>::from(hex_to_nybbles(&pattern_end)?);
 
     let fast_fail_byte = (start_nybbles.len() >= 2)
         .then(|| (start_nybbles[0] << 4) | start_nybbles[1]);
@@ -396,14 +416,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pattern_difficulty =
         16.0_f64.powi((pattern_start.len() + pattern_end.len()) as i32);
 
-    let thread_count = args.threads.map_or_else(
-        || {
-            thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        },
-        |n| n,
-    );
+    let thread_count = args.threads.unwrap_or_else(|| {
+        thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    });
 
     let password = match (args.password, args.ask_password) {
         (Some(pw), _) => pw,
@@ -518,19 +533,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut local_steps: u64 = 0;
             const BATCH_SIZE: usize = ec_walk::BATCH;
-            const REPORT_BATCH_SIZE: u64 = 262_144;
 
             let base_scalar = *initial_sk.to_nonzero_scalar().as_ref();
             let beta = *GLV_BETA;
 
+            // Steps between progress reports and stop checks: a mnemonic step is one slow
+            // BIP32 derivation, so it checks far more often than the walk.
             #[cfg(feature = "mnemonic")]
-            let addrs_per_step: u64 = if args_show_mnemonic { 1 } else { GLV_PER_POINT };
+            let (addrs_per_step, report_every): (u64, u64) =
+                if args_show_mnemonic { (1, 256) } else { (GLV_PER_POINT, 262_144) };
             #[cfg(not(feature = "mnemonic"))]
-            let addrs_per_step: u64 = GLV_PER_POINT;
+            let (addrs_per_step, report_every): (u64, u64) = (GLV_PER_POINT, 262_144);
 
             loop {
-                if local_steps % REPORT_BATCH_SIZE == 0 && local_steps > 0 {
-                    total_attempts.fetch_add(REPORT_BATCH_SIZE * addrs_per_step, Ordering::Relaxed);
+                if local_steps % report_every == 0 && local_steps > 0 {
+                    total_attempts.fetch_add(report_every * addrs_per_step, Ordering::Relaxed);
                     if found_count.load(Ordering::Acquire) >= args_count {
                         break;
                     }
@@ -663,11 +680,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Average rate: {:.0}K attempts/second",
         rate.algebraic_div(1_000.0)
     );
-    if args.count > 1 {
+    if args.count > 1 && found == args.count {
         println!("All wallets saved to: {}", output_dir.display());
     }
     println!("\nTotal time: {elapsed:.2?}");
 
+    (found == args.count)
+        .ok_or_else(|| format!("Saved {found} of {} wallet(s)", args.count))?;
     Ok(())
 }
 
@@ -737,5 +756,62 @@ mod glv_tests {
                 );
             }
         }
+    }
+
+    /// Web3 keystores use AES-128-CTR with a 128-bit counter: block 2 of the key must use
+    /// iv + 1 with the carry, also when the IV's low 32 bits are all ones.
+    #[test]
+    fn keystore_ctr_carries_past_low_32_bits() {
+        use aes::cipher::{BlockCipherEncrypt, KeyInit};
+        let key = [7u8; 16];
+        let mut iv = [0x5au8; 16];
+        iv[12..].copy_from_slice(&[0xff; 4]);
+        let pk = [0x11u8; 32];
+        let aes = Aes128::new(&key.into());
+        let mut want = pk;
+        for (n, chunk) in want.chunks_mut(16).enumerate() {
+            let mut block = (u128::from_be_bytes(iv) + n as u128).to_be_bytes().into();
+            aes.encrypt_block(&mut block);
+            chunk.iter_mut().zip(block.iter()).for_each(|(c, k)| *c ^= k);
+        }
+        assert_eq!(encrypt_private_key(&key, &iv, pk), want);
+    }
+
+    /// geth and foundry parse the keystore `id` as a UUID.
+    #[test]
+    fn keystore_id_is_uuid_v4() {
+        let id = keystore_id(&mut rand::rng());
+        let groups: Vec<&str> = id.split('-').collect();
+        assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12], "{id}");
+        assert!(id.bytes().all(|b| b == b'-' || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{id}");
+        assert!(groups[2].starts_with('4'), "{id}");
+        assert!("89ab".contains(&groups[3][..1]), "{id}");
+    }
+
+    #[test]
+    fn pattern_rejects_non_hex() {
+        assert_eq!(hex_to_nybbles("aB09"), Ok(vec![0xa, 0xb, 0, 9]));
+        for bad in ["0xabc", "dead beef", "g", "o0"] {
+            assert!(hex_to_nybbles(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The thread that saves the last wanted wallet stops at once.
+    #[test]
+    fn claim_and_save_stops_after_last_wallet() {
+        let dir = std::env::temp_dir().join(format!("genwallet-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut bytes = [0u8; 32];
+        bytes[31] = 1;
+        let wallet = SimpleWallet::new(SecretKey::from_slice(&bytes).unwrap());
+        let (found, saved) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let stop = claim_and_save(
+            &wallet, "x", &dir, &ProgressBar::hidden(), &found, &saved, 1, false,
+            #[cfg(feature = "mnemonic")]
+            None,
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved.load(Ordering::Relaxed), 1);
+        assert!(stop);
     }
 }
