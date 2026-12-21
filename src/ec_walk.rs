@@ -6,6 +6,9 @@
 //! `HALF + 1` inversions (the extra one steps the centre by `BATCH·G`). They are
 //! folded into one field inversion with Montgomery's trick.
 //!
+//! Output points are left unnormalized (x magnitude ≤ 5, y ≤ 3): callers serialize them,
+//! which normalizes anyway. The centre stays normalized.
+//!
 //! Field magnitudes follow k256's lazy-reduction rules: `mul`/`square` take inputs of
 //! magnitude ≤ 8 and return magnitude 1, and negation assumes magnitude 1. Debug
 //! builds assert these.
@@ -23,7 +26,7 @@ pub type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 pub const BATCH: usize = 2048;
 const HALF: usize = BATCH / 2;
 
-/// Affine point with normalized coordinates.
+/// Affine point. Coordinates may be unnormalized (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Affine {
     pub x: FieldElement,
@@ -66,6 +69,17 @@ fn add_with_inv(a: &Affine, b_x: &FieldElement, b_y: &FieldElement, inv: &FieldE
     let x = (lambda.square() - a.x - b_x).normalize();
     // y3 = λ·(a_x − x3) − a_y
     let y = (lambda * (a.x - x) - a.y).normalize();
+    Affine { x, y }
+}
+
+/// Like [`add_with_inv`] but leaves `x` (magnitude ≤ 5) and `y` (≤ 3) unnormalized.
+#[inline(always)]
+fn add_with_inv_lazy(a: &Affine, b_x: &FieldElement, b_y: &FieldElement, inv: &FieldElement) -> Affine {
+    let lambda = (*b_y - a.y) * inv;
+    // x3 = λ² − a_x − b_x: 1 + 2 + 2 = magnitude 5.
+    let x = lambda.square() - a.x - b_x;
+    // a_x − x3 has magnitude 1 + 6 = 7 ≤ 8; y3 = 1 + 2 = 3.
+    let y = lambda * (a.x + x.negate(5)) - a.y;
     Affine { x, y }
 }
 
@@ -118,9 +132,9 @@ impl Walker {
             let q = &table[j - 1];
             let inv_j = &inv[j - 1];
             if j < HALF {
-                out[HALF + j] = add_with_inv(&c, &q.x, &q.y, inv_j);
+                out[HALF + j] = add_with_inv_lazy(&c, &q.x, &q.y, inv_j);
             }
-            out[HALF - j] = add_with_inv(&c, &q.x, &(-q.y), inv_j);
+            out[HALF - j] = add_with_inv_lazy(&c, &q.x, &(-q.y), inv_j);
         }
 
         let step = &table[HALF];
@@ -140,6 +154,10 @@ mod tests {
     use super::*;
     use k256::Scalar;
 
+    fn normalized(p: &Affine) -> Affine {
+        Affine { x: p.x.normalize(), y: p.y.normalize() }
+    }
+
     #[test]
     fn walk_matches_scalar_multiplication() {
         let k0 = Scalar::from(0x1234_5678_9abc_def0u64) * Scalar::from(0xfedc_ba98_7654_3210u64);
@@ -151,13 +169,13 @@ mod tests {
             for i in [0usize, 1, 2, HALF - 1, HALF, HALF + 1, BATCH - 2, BATCH - 1] {
                 let k = k0 + Scalar::from(batch * BATCH as u64 + i as u64);
                 let want = Affine::from_point(&(ProjectivePoint::GENERATOR * k).to_affine());
-                assert_eq!(out[i], want, "batch {batch} index {i}");
+                assert_eq!(normalized(&out[i]), want, "batch {batch} index {i}");
             }
         }
         // Every point in the last batch, against a projective walk.
         let mut p = start + ProjectivePoint::GENERATOR * Scalar::from(2 * BATCH as u64);
         for (i, got) in out.iter().enumerate() {
-            assert_eq!(*got, Affine::from_point(&p.to_affine()), "index {i}");
+            assert_eq!(normalized(got), Affine::from_point(&p.to_affine()), "index {i}");
             p += AffinePoint::GENERATOR;
         }
     }

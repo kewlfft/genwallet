@@ -1,6 +1,6 @@
 [package]
 name = "genwallet"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 rust-version = "1.100"
 
@@ -17,13 +17,13 @@ bip32 = { version = "0.6.0", optional = true, features = ["alloc"] }
 scrypt = "0.12.0"
 aes = "0.9.4"
 ctr = "0.10.1"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 # Random number generation
-rand = { version = "0.10.4", features = ["std", "std_rng"] }
+rand = { version = "0.10.5", features = ["std", "std_rng"] }
 
 # Utilities
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 rpassword = "7.5.5"
 keccak-asm = "0.1.9"
 hex = "0.4.3"

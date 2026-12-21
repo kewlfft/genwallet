@@ -5,7 +5,7 @@ compile_error!("genwallet requires x86_64 (keccak-asm)");
 use bip32::XPrv;
 #[cfg(feature = "mnemonic")]
 use bip39::Mnemonic;
-use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
+use k256::{NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::point::AffineCoordinates;
 
@@ -30,8 +30,10 @@ use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
 mod ec_walk;
+mod glv;
 mod keccak_x8;
-use ec_walk::{Affine, FieldElement, Walker};
+use ec_walk::Walker;
+use glv::{BATCHES_PER_FILL, POINTS_PER_FILL, fill_lanes};
 use keccak_x8::keccak256_x8;
 
 /// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
@@ -44,7 +46,7 @@ static ETH_DERIVATION_PATH: LazyLock<bip32::DerivationPath> = LazyLock::new(|| {
 
 /// secp256k1 GLV eigenvalue λ: φ(P) = λ·P = (β·x, y).
 /// Each walked point yields 6 address candidates: ±P, ±φ(P), ±φ²(P).
-const GLV_PER_POINT: u64 = 6;
+const GLV_PER_POINT: u64 = glv::PER_POINT as u64;
 
 
 /// Big-endian λ bytes (cube root of unity in the scalar field).
@@ -53,18 +55,8 @@ const GLV_LAMBDA_BYTES: [u8; 32] = [
     0x12, 0x2e, 0x22, 0xea, 0x20, 0x81, 0x66, 0x78, 0xdf, 0x02, 0x96, 0x7c, 0x1b, 0x23, 0xbd, 0x72,
 ];
 
-/// β in F_p — cube root of unity so φ(x, y) = (β·x, y).
-const GLV_BETA_BYTES: [u8; 32] = [
-    0x7a, 0xe9, 0x6a, 0x2b, 0x65, 0x7c, 0x07, 0x10, 0x6e, 0x64, 0x47, 0x9e, 0xac, 0x34, 0x34, 0xe9,
-    0x9c, 0xf0, 0x49, 0x75, 0x12, 0xf5, 0x89, 0x95, 0xc1, 0x39, 0x6c, 0x28, 0x71, 0x95, 0x01, 0xee,
-];
-
 static GLV_LAMBDA: LazyLock<Scalar> = LazyLock::new(|| {
     Scalar::from_repr(GLV_LAMBDA_BYTES.into()).expect("GLV lambda is a valid scalar")
-});
-
-static GLV_BETA: LazyLock<FieldElement> = LazyLock::new(|| {
-    FieldElement::from_repr(GLV_BETA_BYTES.into()).expect("GLV beta is a valid field element")
 });
 
 /// Recover `± λ^power · (base + offset)` from a GLV match.
@@ -88,25 +80,6 @@ fn address_from_keccak(hash: impl AsRef<[u8]>) -> [u8; 20] {
     hash.as_ref()[12..32]
         .try_into()
         .expect("keccak digest is 32 bytes")
-}
-
-/// Six (x‖y) pubkey encodings: ±P, ±φ(P), ±φ²(P) via β·x (no field inversion).
-#[inline(always)]
-fn glv_pubkey_coords(point: &Affine, beta: &FieldElement) -> [(FieldBytes, FieldBytes, u8); 6] {
-    let x = point.x.to_bytes();
-    let y = point.y.to_bytes();
-    let y_neg = (-point.y).to_bytes();
-    let x_phi = point.x * beta;
-    let x_phi2 = (x_phi * beta).to_bytes();
-    let x_phi = x_phi.to_bytes();
-    [
-        (x, y, 0),
-        (x, y_neg, 1),
-        (x_phi, y, 2),
-        (x_phi, y_neg, 3),
-        (x_phi2, y, 4),
-        (x_phi2, y_neg, 5),
-    ]
 }
 
 struct SimpleWallet {
@@ -527,15 +500,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut walker = Walker::new(&ProjectivePoint::from(initial_sk.public_key()));
             let mut affine_points = Walker::new_batch_buffer();
             let simd = keccak_x8::simd_available();
-            let mut msgs = [[0u8; 64]; 8];
-            let mut tags = [(0usize, 0u8); 8];
+            let mut lanes = [[[0u64; 8]; 8]; BATCHES_PER_FILL];
             let mut hashes = [[0u8; 32]; 8];
 
             let mut local_steps: u64 = 0;
             const BATCH_SIZE: usize = ec_walk::BATCH;
 
             let base_scalar = *initial_sk.to_nonzero_scalar().as_ref();
-            let beta = *GLV_BETA;
+            let beta = *glv::BETA;
 
             // Steps between progress reports and stop checks: a mnemonic step is one slow
             // BIP32 derivation, so it checks far more often than the walk.
@@ -586,66 +558,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 walker.next_batch(&mut affine_points);
 
-                // 6 candidates per point, hashed 8 at a time; BATCH_SIZE * 6 is a multiple of 8.
-                const _: () = assert!(BATCH_SIZE * GLV_PER_POINT as usize % 8 == 0);
-                let mut candidates = affine_points.iter().enumerate().flat_map(|(i, point)| {
-                    glv_pubkey_coords(point, &beta).map(|(x, y, which)| (i, x, y, which))
-                });
-                for _ in 0..BATCH_SIZE * GLV_PER_POINT as usize / 8 {
-                    for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
-                        let (i, x, y, which) = candidates.next().expect("8 | candidates");
-                        msg[..32].copy_from_slice(&x);
-                        msg[32..].copy_from_slice(&y);
-                        *tag = (i, which);
-                    }
-                    keccak256_x8(&msgs, &mut hashes, simd);
+                const _: () = assert!(BATCH_SIZE % POINTS_PER_FILL == 0);
+                for (group, points) in affine_points.chunks_exact(POINTS_PER_FILL).enumerate() {
+                    fill_lanes(points, &beta, &mut lanes);
+                    for (batch, batch_lanes) in lanes.iter().enumerate() {
+                        keccak256_x8(batch_lanes, &mut hashes, simd);
 
-                    for (hash, &(i, which)) in hashes.iter().zip(&tags) {
-                        let addr_bytes = &hash[12..];
+                        for (m, hash) in hashes.iter().enumerate() {
+                            let addr_bytes = &hash[12..];
 
-                        if !match_prefix_suffix_bytes(
-                            addr_bytes,
-                            &start_nybbles,
-                            &end_nybbles,
-                            fast_fail_byte,
-                        ) {
-                            continue;
-                        }
+                            if !match_prefix_suffix_bytes(
+                                addr_bytes,
+                                &start_nybbles,
+                                &end_nybbles,
+                                fast_fail_byte,
+                            ) {
+                                continue;
+                            }
 
-                        let offset = local_steps + i as u64;
-                        let matched_scalar = recover_glv_scalar(&base_scalar, offset, which);
-                        let Some(nz) = Option::<NonZeroScalar>::from(NonZeroScalar::new(matched_scalar))
-                        else {
-                            continue;
-                        };
-                        let wallet = SimpleWallet::new(SecretKey::from(nz));
+                            let c = batch * 8 + m;
+                            let i = group * POINTS_PER_FILL + c / glv::PER_POINT;
+                            let which = (c % glv::PER_POINT) as u8;
+                            let offset = local_steps + i as u64;
+                            let matched_scalar = recover_glv_scalar(&base_scalar, offset, which);
+                            let Some(nz) = Option::<NonZeroScalar>::from(NonZeroScalar::new(matched_scalar))
+                            else {
+                                continue;
+                            };
+                            let wallet = SimpleWallet::new(SecretKey::from(nz));
 
-                        // Always reconcile: hashed walk coords must match the recovered key's
-                        // address before we treat this as a vanity hit (release included).
-                        if wallet.address.as_slice() != addr_bytes {
-                            pb.suspend(|| {
-                                eprintln!(
-                                    "GLV verify failed (which={which}): hashed 0x{} vs key 0x{}",
-                                    hex::encode(addr_bytes),
-                                    hex::encode(wallet.address)
-                                );
-                            });
-                            continue;
-                        }
+                            // Always reconcile: hashed walk coords must match the recovered key's
+                            // address before we treat this as a vanity hit (release included).
+                            if wallet.address.as_slice() != addr_bytes {
+                                pb.suspend(|| {
+                                    eprintln!(
+                                        "GLV verify failed (which={which}): hashed 0x{} vs key 0x{}",
+                                        hex::encode(addr_bytes),
+                                        hex::encode(wallet.address)
+                                    );
+                                });
+                                continue;
+                            }
 
-                        if claim_and_save(
-                            &wallet,
-                            &password,
-                            &output_dir,
-                            &pb,
-                            &found_count,
-                            &saved_count,
-                            args_count,
-                            args_show_key,
-                            #[cfg(feature = "mnemonic")]
-                            None,
-                        ) {
-                            return;
+                            if claim_and_save(
+                                &wallet,
+                                &password,
+                                &output_dir,
+                                &pb,
+                                &found_count,
+                                &saved_count,
+                                args_count,
+                                args_show_key,
+                                #[cfg(feature = "mnemonic")]
+                                None,
+                            ) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -727,35 +695,34 @@ mod glv_tests {
         let mut batch = Walker::new_batch_buffer();
         walker.next_batch(&mut batch);
 
-        let beta = *GLV_BETA;
-        let simd = keccak_x8::simd_available();
-        let mut msgs = [[0u8; 64]; 8];
-        let mut tags = [(0usize, 0u8); 8];
+        let beta = *glv::BETA;
+        let mut lanes = [[[0u64; 8]; 8]; BATCHES_PER_FILL];
         let mut hashes = [[0u8; 32]; 8];
-
-        let mut candidates = batch.iter().enumerate().flat_map(|(i, point)| {
-            glv_pubkey_coords(point, &beta).map(|(x, y, which)| (i, x, y, which))
-        });
-        for _ in 0..ec_walk::BATCH * GLV_PER_POINT as usize / 8 {
-            for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
-                let (i, x, y, which) = candidates.next().expect("candidates");
-                msg[..32].copy_from_slice(&x);
-                msg[32..].copy_from_slice(&y);
-                *tag = (i, which);
-            }
-            keccak256_x8(&msgs, &mut hashes, simd);
-            for (hash, &(i, which)) in hashes.iter().zip(&tags) {
-                let addr_bytes = &hash[12..];
-                let recovered = recover_glv_scalar(&base, i as u64, which);
-                let nz = NonZeroScalar::new(recovered).expect("nonzero");
-                let wallet = SimpleWallet::new(SecretKey::from(nz));
-                assert_eq!(
-                    wallet.address.as_slice(),
-                    addr_bytes,
-                    "mismatch i={i} which={which}"
-                );
+        let mut checked = 0;
+        for (group, points) in batch.chunks_exact(POINTS_PER_FILL).enumerate() {
+            fill_lanes(points, &beta, &mut lanes);
+            for (b, batch_lanes) in lanes.iter().enumerate() {
+                // AVX-512 (when present) on every group; the keccak-asm fallback on the first few.
+                for use_simd in [true, false] {
+                    if !use_simd && group >= 4 {
+                        continue;
+                    }
+                    let simd = use_simd && keccak_x8::simd_available();
+                    keccak256_x8(batch_lanes, &mut hashes, simd);
+                    for (m, hash) in hashes.iter().enumerate() {
+                        let c = b * 8 + m;
+                        let i = group * POINTS_PER_FILL + c / glv::PER_POINT;
+                        let which = (c % glv::PER_POINT) as u8;
+                        let recovered = recover_glv_scalar(&base, i as u64, which);
+                        let nz = NonZeroScalar::new(recovered).expect("nonzero");
+                        let wallet = SimpleWallet::new(SecretKey::from(nz));
+                        assert_eq!(wallet.address.as_slice(), &hash[12..], "mismatch i={i} which={which} simd={simd}");
+                        checked += 1;
+                    }
+                }
             }
         }
+        assert!(checked >= ec_walk::BATCH * glv::PER_POINT);
     }
 
     /// Web3 keystores use AES-128-CTR with a 128-bit counter: block 2 of the key must use

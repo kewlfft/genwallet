@@ -20,6 +20,9 @@ mod keccak_x8;
 #[path = "../src/ec_walk.rs"]
 #[allow(unused_imports, dead_code)]
 mod ec_walk;
+#[path = "../src/glv.rs"]
+#[allow(dead_code)]
+mod glv;
 
 type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
@@ -317,7 +320,7 @@ fn run_x8(batch_size: usize, simd: bool) -> (u64, f64) {
                 msg[32..].copy_from_slice(&y);
                 *tag = (i, which);
             }
-            keccak_x8::keccak256_x8(&msgs, &mut hashes, simd);
+            keccak_x8::keccak256_x8(&keccak_x8::lanes_from_msgs(&msgs), &mut hashes, simd);
             for (hash, &(i, which)) in hashes.iter().zip(&tags) {
                 if match_nybbles(&hash[12..], &START_DEAD, &end_empty, Some(FAST_DEAD)) {
                     black_box(recover_match(&base, i as u64, which));
@@ -342,59 +345,36 @@ fn run_x8(batch_size: usize, simd: bool) -> (u64, f64) {
     (total, total as f64 / start.elapsed().as_secs_f64())
 }
 
-#[inline(always)]
-fn glv_coords_walk(point: &ec_walk::Affine, beta: &FieldElement) -> [(FieldBytes, FieldBytes, u8); 6] {
-    let x = point.x.to_bytes();
-    let y = point.y.to_bytes();
-    let y_neg = (-point.y).to_bytes();
-    let x_phi = point.x * beta;
-    let x_phi2 = (x_phi * beta).to_bytes();
-    let x_phi = x_phi.to_bytes();
-    [
-        (x, y, 0),
-        (x, y_neg, 1),
-        (x_phi, y, 2),
-        (x_phi, y_neg, 3),
-        (x_phi2, y, 4),
-        (x_phi2, y_neg, 5),
-    ]
-}
-
-/// Mirrors main.rs since 0.8.x: affine ±jG walk with one batched inversion + 8-way keccak.
+/// Mirrors main.rs: affine ±jG walk with one batched inversion, GLV candidates written
+/// straight into Keccak lanes, 8-way keccak.
 fn run_walk(simd: bool) -> (u64, f64) {
-    let batch_size = ec_walk::BATCH;
     let mut start = ProjectivePoint::GENERATOR;
     for _ in 0..97 {
         start += AffinePoint::GENERATOR;
     }
     let mut walker = ec_walk::Walker::new(&start);
     let mut affines = ec_walk::Walker::new_batch_buffer();
-    let beta = *GLV_BETA;
+    let beta = *glv::BETA;
     let base = Scalar::from(0x1234_5678u64);
-    let mut msgs = [[0u8; 64]; 8];
-    let mut tags = [(0usize, 0u8); 8];
+    let mut lanes = [[[0u64; 8]; 8]; glv::BATCHES_PER_FILL];
     let mut hashes = [[0u8; 32]; 8];
     let end_empty: [u8; 0] = [];
 
     let mut step = || -> u64 {
         walker.next_batch(&mut affines);
-        let mut candidates = affines.iter().enumerate().flat_map(|(i, point)| {
-            glv_coords_walk(point, &beta).map(|(x, y, which)| (i, x, y, which))
-        });
         let mut addrs = 0u64;
-        for _ in 0..batch_size * GLV_PER_POINT as usize / 8 {
-            for (msg, tag) in msgs.iter_mut().zip(&mut tags) {
-                let (i, x, y, which) = candidates.next().unwrap();
-                msg[..32].copy_from_slice(&x);
-                msg[32..].copy_from_slice(&y);
-                *tag = (i, which);
-            }
-            keccak_x8::keccak256_x8(&msgs, &mut hashes, simd);
-            for (hash, &(i, which)) in hashes.iter().zip(&tags) {
-                if match_nybbles(&hash[12..], &START_DEAD, &end_empty, Some(FAST_DEAD)) {
-                    black_box(recover_match(&base, i as u64, which));
+        for (group, points) in affines.chunks_exact(glv::POINTS_PER_FILL).enumerate() {
+            glv::fill_lanes(points, &beta, &mut lanes);
+            for (b, batch_lanes) in lanes.iter().enumerate() {
+                keccak_x8::keccak256_x8(batch_lanes, &mut hashes, simd);
+                for (m, hash) in hashes.iter().enumerate() {
+                    if match_nybbles(&hash[12..], &START_DEAD, &end_empty, Some(FAST_DEAD)) {
+                        let c = b * 8 + m;
+                        let i = group * glv::POINTS_PER_FILL + c / glv::PER_POINT;
+                        black_box(recover_match(&base, i as u64, (c % glv::PER_POINT) as u8));
+                    }
+                    addrs += 1;
                 }
-                addrs += 1;
             }
         }
         addrs
