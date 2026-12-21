@@ -6,6 +6,7 @@ use bip32::XPrv;
 #[cfg(feature = "mnemonic")]
 use bip39::Mnemonic;
 use k256::{NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
+use k256::elliptic_curve::Generate;
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::point::AffineCoordinates;
 
@@ -291,15 +292,9 @@ fn claim_and_save(
     }
 }
 
-/// Uniform key in (0, n): rejection resamples (~2^-128 odds), never a fixed fallback key.
-fn random_scalar(rng: &mut impl Rng) -> Scalar {
-    loop {
-        let mut bytes = [0u8; 32];
-        rng.fill_bytes(&mut bytes);
-        if let Ok(sk) = SecretKey::from_slice(&bytes) {
-            return *sk.to_nonzero_scalar().as_ref();
-        }
-    }
+/// Uniform key in (0, n) (rejection sampling, never a fixed fallback key).
+fn random_scalar(rng: &mut StdRng) -> Scalar {
+    *NonZeroScalar::generate_from_rng(rng).as_ref()
 }
 
 fn hex_to_nybbles(hex_str: &str) -> Result<Vec<u8>, String> {
@@ -509,7 +504,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         handles.push(thread::spawn(move || {
             let mut rng = StdRng::from_seed(seed);
 
-            let beta = *glv::BETA;
             // Recovers, checks and saves the key of a matching candidate. True: stop this worker.
             let on_match = |addr_bytes: &[u8], base: &Scalar, offset: u64, which: u8| -> bool {
                 let matched_scalar = recover_glv_scalar(base, offset, which);
@@ -550,34 +544,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 8 walks per thread in AVX-512 IFMA lanes, each from its own random key.
             #[cfg(ifma)]
-            let (bases, mut walker, beta8, mut hashes) = {
+            let (bases, mut walker) = {
                 let bases: [Scalar; ifma_walk::LANES] = core::array::from_fn(|_| random_scalar(&mut rng));
-                let starts = bases.map(|k| ProjectivePoint::GENERATOR * k);
-                let beta8 = ifma_walk::Fe::splat(&ifma_walk::limbs52(&ifma_walk::words_of(&beta)));
-                (bases, ifma_walk::Walker8::new(&starts), beta8, [[[0u8; 32]; 8]; 6])
+                (bases, ifma_walk::Walker8::new(&bases.map(|k| ProjectivePoint::GENERATOR * k)))
             };
-            #[cfg(ifma)]
-            const BATCH_SIZE: usize = ifma_walk::BATCH;
             #[cfg(ifma)]
             const WALK_ADDRS_PER_STEP: u64 = ifma_walk::LANES as u64 * GLV_PER_POINT;
 
             #[cfg(not(ifma))]
-            let (base, mut walker, mut affine_points, simd, mut lanes, mut hashes) = {
+            let (base, mut walker, mut affine_points, beta, simd, mut lanes, mut hashes) = {
                 let base = random_scalar(&mut rng);
                 (
                     base,
                     Walker::new(&(ProjectivePoint::GENERATOR * base)),
                     Walker::new_batch_buffer(),
+                    *glv::BETA,
                     keccak_x8::simd_available(),
                     [[[0u64; 8]; 8]; BATCHES_PER_FILL],
                     [[0u8; 32]; 8],
                 )
             };
             #[cfg(not(ifma))]
-            const BATCH_SIZE: usize = ec_walk::BATCH;
-            #[cfg(not(ifma))]
             const WALK_ADDRS_PER_STEP: u64 = GLV_PER_POINT;
 
+            const BATCH_SIZE: usize = ec_walk::BATCH;
             let mut local_steps: u64 = 0;
 
             // Steps between progress reports and stop checks (~0.1 s or less of work): a
@@ -632,28 +622,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 #[cfg(ifma)]
-                {
-                    let mut stop = false;
-                    walker.next_batch(|i, x, y| {
-                        if stop {
-                            return;
-                        }
-                        ifma_walk::glv_hashes(x, y, &beta8, &mut hashes);
-                        for (which, lane_hashes) in hashes.iter().enumerate() {
-                            for (lane, hash) in lane_hashes.iter().enumerate() {
-                                let addr = &hash[12..];
-                                if is_match(addr)
-                                    && on_match(addr, &bases[lane], local_steps + i as u64, which as u8)
-                                {
-                                    stop = true;
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                    if stop {
-                        return;
-                    }
+                if walker.next_hashes(|lane, i, which, hash| {
+                    let addr = &hash[12..];
+                    is_match(addr) && on_match(addr, &bases[lane], local_steps + i as u64, which)
+                }) {
+                    return;
                 }
 
                 #[cfg(not(ifma))]
@@ -791,34 +764,23 @@ mod glv_tests {
     }
 
     /// 8-lane IFMA walk → GLV hashes → recover from the lane's own base → SimpleWallet
-    /// address, for the first 64 points of a batch in every lane (3072 candidates).
+    /// address, for the first 3072 candidates hashed in the second batch.
     #[cfg(ifma)]
     #[test]
     fn ifma_walk_glv_recovers_matching_address() {
         let bases: [Scalar; ifma_walk::LANES] =
             core::array::from_fn(|l| Scalar::from(0x1111_2222_3333_4444u64) * Scalar::from(l as u64 + 7));
         let mut walker = ifma_walk::Walker8::new(&bases.map(|k| ProjectivePoint::GENERATOR * k));
-        let beta8 = ifma_walk::Fe::splat(&ifma_walk::limbs52(&ifma_walk::words_of(&glv::BETA)));
-        let mut hashes = [[[0u8; 32]; 8]; 6];
         let mut checked = 0;
         // Second batch, so the offset includes a whole batch.
-        walker.next_batch(|_, _, _| {});
-        walker.next_batch(|i, x, y| {
-            if i >= 64 {
-                return;
-            }
-            ifma_walk::glv_hashes(x, y, &beta8, &mut hashes);
-            for (which, lane_hashes) in hashes.iter().enumerate() {
-                for (lane, hash) in lane_hashes.iter().enumerate() {
-                    let offset = (ifma_walk::BATCH + i) as u64;
-                    let k = recover_glv_scalar(&bases[lane], offset, which as u8);
-                    let wallet = SimpleWallet::new(SecretKey::from(NonZeroScalar::new(k).expect("nonzero")));
-                    assert_eq!(wallet.address.as_slice(), &hash[12..], "lane {lane} i {i} which {which}");
-                    checked += 1;
-                }
-            }
-        });
-        assert_eq!(checked, 64 * 6 * ifma_walk::LANES);
+        assert!(!walker.next_hashes(|_, _, _, _| false));
+        assert!(walker.next_hashes(|lane, i, which, hash| {
+            let k = recover_glv_scalar(&bases[lane], (ec_walk::BATCH + i) as u64, which);
+            let wallet = SimpleWallet::new(SecretKey::from(NonZeroScalar::new(k).expect("nonzero")));
+            assert_eq!(wallet.address.as_slice(), &hash[12..], "lane {lane} i {i} which {which}");
+            checked += 1;
+            checked == 3072
+        }));
     }
 
     /// Web3 keystores use AES-128-CTR with a 128-bit counter: block 2 of the key must use

@@ -24,7 +24,7 @@ pub type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
 /// Points per batch.
 pub const BATCH: usize = 2048;
-const HALF: usize = BATCH / 2;
+pub(crate) const HALF: usize = BATCH / 2;
 
 /// Affine point. Coordinates may be unnormalized (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ impl Affine {
 }
 
 /// `TABLE[j-1] = j·G` for `j in 1..=HALF`, and `TABLE[HALF] = BATCH·G`.
-static TABLE: LazyLock<Box<[Affine]>> = LazyLock::new(|| {
+pub(crate) static TABLE: LazyLock<Box<[Affine]>> = LazyLock::new(|| {
     let mut pts = Vec::with_capacity(HALF + 1);
     let mut p = ProjectivePoint::GENERATOR;
     for _ in 0..HALF {

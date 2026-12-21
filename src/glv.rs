@@ -32,15 +32,25 @@ pub static BETA: LazyLock<FieldElement> = LazyLock::new(|| {
 });
 
 /// secp256k1 p as little-endian u64 limbs.
-const P: [u64; 4] = [0xFFFF_FFFE_FFFF_FC2F, u64::MAX, u64::MAX, u64::MAX];
+pub(crate) const P: [u64; 4] = [0xFFFF_FFFE_FFFF_FC2F, u64::MAX, u64::MAX, u64::MAX];
 /// 2^256 − p.
-const P_COMPLEMENT: u64 = 0x1_0000_03D1;
+pub(crate) const P_COMPLEMENT: u64 = 0x1_0000_03D1;
 
 /// Little-endian limbs of a field element (any magnitude; serialization normalizes).
 #[inline(always)]
-fn limbs(fe: &FieldElement) -> [u64; 4] {
+pub(crate) fn limbs(fe: &FieldElement) -> [u64; 4] {
     let b: FieldBytes = fe.to_bytes();
     core::array::from_fn(|k| u64::from_be_bytes(b[24 - 8 * k..32 - 8 * k].try_into().unwrap()))
+}
+
+/// Inverse of [`limbs`]; `w` must be < p.
+#[cfg(any(ifma, test))]
+pub(crate) fn from_limbs(w: &[u64; 4]) -> FieldElement {
+    let mut b = [0u8; 32];
+    for k in 0..4 {
+        b[24 - 8 * k..32 - 8 * k].copy_from_slice(&w[k].to_be_bytes());
+    }
+    FieldElement::from_repr(b.into()).expect("< p")
 }
 
 /// −a mod p for a < p.
@@ -107,28 +117,20 @@ pub fn fill_lanes(points: &[Affine], beta: &FieldElement, out: &mut [Lanes; BATC
 mod tests {
     use super::*;
 
-    fn fe(limbs: [u64; 4]) -> FieldElement {
-        let mut b = [0u8; 32];
-        for k in 0..4 {
-            b[24 - 8 * k..32 - 8 * k].copy_from_slice(&limbs[k].to_be_bytes());
-        }
-        FieldElement::from_repr(b.into()).expect("< p")
-    }
-
     /// Integer −a and a + b agree with field arithmetic, edge values included.
     #[test]
     fn integer_ops_match_field() {
         let p1 = [P[0] - 1, P[1], P[2], P[3]];
         let vals = [[0, 0, 0, 0], [1, 0, 0, 0], p1, [P_COMPLEMENT, 0, 0, 0], limbs(&BETA), [u64::MAX, 7, 0, 1 << 63]];
         for a in vals {
-            assert_eq!(fe(neg(a)), (-fe(a)).normalize(), "neg {a:x?}");
+            assert_eq!(from_limbs(&neg(a)), (-from_limbs(&a)).normalize(), "neg {a:x?}");
             for b in vals {
-                assert_eq!(fe(add_mod(a, b)), (fe(a) + fe(b)).normalize(), "add {a:x?} {b:x?}");
+                assert_eq!(from_limbs(&add_mod(a, b)), (from_limbs(&a) + from_limbs(&b)).normalize(), "add {a:x?} {b:x?}");
             }
         }
         // β² x = −x − β x
         let x = limbs(&BETA.square());
         let bx = limbs(&(BETA.square() * *BETA));
-        assert_eq!(fe(neg(add_mod(x, bx))), (BETA.square() * BETA.square()).normalize());
+        assert_eq!(from_limbs(&neg(add_mod(x, bx))), (BETA.square() * BETA.square()).normalize());
     }
 }
