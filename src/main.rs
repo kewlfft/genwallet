@@ -15,8 +15,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use scrypt::{scrypt, Params as ScryptParams};
 use aes::Aes128;
-use ctr::Ctr128BE;
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 
 use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -164,6 +163,8 @@ struct Args {
     show_mnemonic: bool,
 }
 
+fn hex(b: impl AsRef<[u8]>) -> String { b.as_ref().iter().map(|x| format!("{x:02x}")).collect() }
+
 fn redact_private_key(private_key: &str) -> String {
     format!("{}...{}", &private_key[..4], &private_key[private_key.len() - 4..])
 }
@@ -173,7 +174,7 @@ fn save_encrypted_wallet(
     password: &str,
     output_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let addr = hex::encode(wallet.address);
+    let addr = hex(wallet.address);
     let file_path = output_dir.join(format!("{addr}.json"));
     let private_key_bytes = wallet.to_bytes();
 
@@ -188,7 +189,7 @@ fn save_encrypted_wallet(
     let scrypt_params = ScryptParams::new(18, 8, 1).unwrap();
     scrypt(password.as_bytes(), &salt, &scrypt_params, &mut derived_key).unwrap();
 
-    let ciphertext = encrypt_private_key(&derived_key[..16], &iv, private_key_bytes);
+    let ciphertext = encrypt_private_key(derived_key[..16].try_into().unwrap(), &iv, private_key_bytes);
 
     let mut mac_hasher = Keccak256::new();
     mac_hasher.update(&derived_key[16..32]);
@@ -197,36 +198,43 @@ fn save_encrypted_wallet(
 
     let id = keystore_id(&mut rng);
 
-    let keystore = serde_json::json!({
-        "version": 3,
-        "id": id,
-        "address": format!("0x{addr}"),
-        "crypto": {
-            "ciphertext": hex::encode(ciphertext),
-            "cipherparams": { "iv": hex::encode(iv) },
-            "cipher": "aes-128-ctr",
-            "kdf": "scrypt",
-            "kdfparams": {
-                "dklen": 32,
-                "salt": hex::encode(salt),
-                "n": 262144,
-                "r": 8,
-                "p": 1,
-            },
-            "mac": hex::encode(mac),
-        },
-    });
-
-    fs::write(&file_path, serde_json::to_string_pretty(&keystore)?)?;
+    // serde_json's pretty layout (keys sorted), as earlier versions wrote it.
+    let (ct, iv, salt, mac) = (hex(ciphertext), hex(iv), hex(salt), hex(mac));
+    fs::write(&file_path, format!(
+        r#"{{
+  "address": "0x{addr}",
+  "crypto": {{
+    "cipher": "aes-128-ctr",
+    "cipherparams": {{
+      "iv": "{iv}"
+    }},
+    "ciphertext": "{ct}",
+    "kdf": "scrypt",
+    "kdfparams": {{
+      "dklen": 32,
+      "n": 262144,
+      "p": 1,
+      "r": 8,
+      "salt": "{salt}"
+    }},
+    "mac": "{mac}"
+  }},
+  "id": "{id}",
+  "version": 3
+}}"#
+    ))?;
     Ok(file_path)
 }
 
 /// AES-128-CTR as Web3 keystores define it: the whole 16-byte IV is the big-endian counter.
-fn encrypt_private_key(key: &[u8], iv: &[u8; 16], private_key: [u8; 32]) -> [u8; 32] {
-    let mut cipher = Ctr128BE::<Aes128>::new_from_slices(key, iv).unwrap();
-    let mut ciphertext = private_key;
-    cipher.apply_keystream(&mut ciphertext);
-    ciphertext
+fn encrypt_private_key(key: &[u8; 16], iv: &[u8; 16], mut private_key: [u8; 32]) -> [u8; 32] {
+    let aes = Aes128::new(key.into());
+    for (n, chunk) in private_key.chunks_mut(16).enumerate() {
+        let mut block = u128::from_be_bytes(*iv).wrapping_add(n as u128).to_be_bytes().into();
+        aes.encrypt_block(&mut block);
+        chunk.iter_mut().zip(block.iter()).for_each(|(c, k)| *c ^= k);
+    }
+    private_key
 }
 
 /// Random (v4) UUID: geth and foundry refuse a keystore whose `id` is not one.
@@ -235,7 +243,7 @@ fn keystore_id(rng: &mut impl Rng) -> String {
     rng.fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex::encode(b);
+    let h = hex(b);
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
@@ -262,8 +270,8 @@ fn claim_and_save(
         Ok(path) => {
             pb.suspend(|| {
                 println!("\n🎉 Found wallet {} of {}", idx + 1, args_count);
-                println!("Address:    0x{}", hex::encode(wallet.address));
-                let pk = hex::encode(wallet.to_bytes());
+                println!("Address:    0x{}", hex(wallet.address));
+                let pk = hex(wallet.to_bytes());
                 if show_key {
                     println!("PrivateKey: {pk}");
                 } else {
@@ -282,8 +290,8 @@ fn claim_and_save(
         Err(e) => {
             pb.suspend(|| {
                 eprintln!("\nError: could not save wallet {}: {e}", idx + 1);
-                eprintln!("Address:    0x{}", hex::encode(wallet.address));
-                eprintln!("PrivateKey: {}", hex::encode(wallet.to_bytes()));
+                eprintln!("Address:    0x{}", hex(wallet.address));
+                eprintln!("PrivateKey: {}", hex(wallet.to_bytes()));
                 #[cfg(feature = "mnemonic")]
                 if let Some(m) = mnemonic {
                     eprintln!("Mnemonic:   {m}");
@@ -386,7 +394,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let output_dir = args.output_dir.map_or_else(
         || {
-            dirs::cache_dir()
+            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
                 .map(|p| p.join("genwallet"))
                 .unwrap_or_else(|| PathBuf::from("/tmp/genwallet"))
         },
@@ -520,8 +529,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pb.suspend(|| {
                         eprintln!(
                             "GLV verify failed (which={which}): hashed 0x{} vs key 0x{}",
-                            hex::encode(addr_bytes),
-                            hex::encode(wallet.address)
+                            hex(addr_bytes),
+                            hex(wallet.address)
                         );
                     });
                     return false;
@@ -708,7 +717,7 @@ mod glv_tests {
         let mnemonic = Mnemonic::from_entropy(&[0u8; 16]).expect("entropy");
         let wallet = SimpleWallet::from_mnemonic(&mnemonic).expect("derive");
         assert_eq!(
-            hex::encode(wallet.address),
+            hex(wallet.address),
             "9858effd232b4033e47d90003d41ec34ecaeda94"
         );
     }
@@ -720,7 +729,7 @@ mod glv_tests {
         bytes[31] = 1;
         let wallet = SimpleWallet::new(SecretKey::from_slice(&bytes).unwrap());
         assert_eq!(
-            hex::encode(wallet.address),
+            hex(wallet.address),
             "7e5f4552091a69125d5dfcb7b8c2659029395bdf"
         );
     }
@@ -781,19 +790,13 @@ mod glv_tests {
     /// iv + 1 with the carry, also when the IV's low 32 bits are all ones.
     #[test]
     fn keystore_ctr_carries_past_low_32_bits() {
-        use aes::cipher::{BlockCipherEncrypt, KeyInit};
-        let key = [7u8; 16];
         let mut iv = [0x5au8; 16];
         iv[12..].copy_from_slice(&[0xff; 4]);
-        let pk = [0x11u8; 32];
-        let aes = Aes128::new(&key.into());
-        let mut want = pk;
-        for (n, chunk) in want.chunks_mut(16).enumerate() {
-            let mut block = (u128::from_be_bytes(iv) + n as u128).to_be_bytes().into();
-            aes.encrypt_block(&mut block);
-            chunk.iter_mut().zip(block.iter()).for_each(|(c, k)| *c ^= k);
-        }
-        assert_eq!(encrypt_private_key(&key, &iv, pk), want);
+        // Known answers from the RustCrypto ctr crate (Ctr128BE), incl. the full wrap.
+        let want = "92ce69c69190cc7cc9798d621d3db6cb0f1bbadd9a50ed3f0befa1318e490702";
+        assert_eq!(hex(encrypt_private_key(&[7; 16], &iv, [0x11; 32])), want);
+        let want = "3dffe69ca401ced4ad22342c9a920e845d92a0581ac0b63d42568957995480be";
+        assert_eq!(hex(encrypt_private_key(&[7; 16], &[0xff; 16], [0x11; 32])), want);
     }
 
     /// geth and foundry parse the keystore `id` as a UUID.
