@@ -19,7 +19,7 @@ cargo build --release --features mnemonic
 ## Usage
 
 ```bash
-./target/release/genwallet --start abc --end def --count 1
+./target/release/genwallet --start abc --end def --wallets 1
 ```
 ## Security
 

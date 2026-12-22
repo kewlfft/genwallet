@@ -19,11 +19,11 @@ use core::arch::x86_64::*;
 use k256::{ProjectivePoint, Scalar};
 
 use crate::ec_walk::{Affine, FieldElement, HALF, TABLE};
-use crate::glv::{self, from_limbs, limbs};
+use crate::glv::{self, GlvWalk, from_limbs, limbs};
 use crate::keccak_x8::keccak256_x8;
 
 /// Walks per thread (AVX-512 lanes).
-pub const LANES: usize = 8;
+const LANES: usize = 8;
 
 type V = __m512i;
 
@@ -302,18 +302,15 @@ pub struct Walker8 {
     hashes: [[[u8; 32]; LANES]; glv::PER_POINT],
 }
 
-impl Walker8 {
-    /// Lane `l` begins at `starts[l]` (offset 0).
-    pub fn new(starts: &[ProjectivePoint; LANES]) -> Self {
-        Self { walk: Walk::new(starts), beta: Fe::splat(&glv::BETA), hashes: [[[0; 32]; LANES]; glv::PER_POINT] }
+impl GlvWalk for Walker8 {
+    const LANES: usize = LANES;
+
+    fn new(starts: &[ProjectivePoint]) -> Self {
+        Self { walk: Walk::new(starts.try_into().expect("8 starts")), beta: Fe::splat(&glv::BETA), hashes: [[[0; 32]; LANES]; glv::PER_POINT] }
     }
 
-    /// Hashes the next batch: calls `f(lane, i, which, digest)` for every candidate of
-    /// `start + (k·BATCH + i)·G` on the k-th call, `which` as in `recover_glv_scalar`
-    /// (bit 0 = −y, bits 1.. = power of β on x). Returns true, ending the batch early,
-    /// once `f` does.
     #[inline(always)]
-    pub fn next_hashes(&mut self, mut f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool {
+    fn next_hashes(&mut self, mut f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool {
         let (beta, hashes) = (&self.beta, &mut self.hashes);
         let mut stop = false;
         self.walk.next_batch(|i, x, y| {
