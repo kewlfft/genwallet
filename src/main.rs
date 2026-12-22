@@ -15,7 +15,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use scrypt::{scrypt, Params as ScryptParams};
 use aes::Aes128;
-use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use ctr::Ctr128BE;
+use ctr::cipher::{KeyIvInit, StreamCipher};
 
 use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -228,12 +229,7 @@ fn save_encrypted_wallet(
 
 /// AES-128-CTR as Web3 keystores define it: the whole 16-byte IV is the big-endian counter.
 fn encrypt_private_key(key: &[u8; 16], iv: &[u8; 16], mut private_key: [u8; 32]) -> [u8; 32] {
-    let aes = Aes128::new(key.into());
-    for (n, chunk) in private_key.chunks_mut(16).enumerate() {
-        let mut block = u128::from_be_bytes(*iv).wrapping_add(n as u128).to_be_bytes().into();
-        aes.encrypt_block(&mut block);
-        chunk.iter_mut().zip(block.iter()).for_each(|(c, k)| *c ^= k);
-    }
+    Ctr128BE::<Aes128>::new(key.into(), iv.into()).apply_keystream(&mut private_key);
     private_key
 }
 
@@ -792,7 +788,7 @@ mod glv_tests {
     fn keystore_ctr_carries_past_low_32_bits() {
         let mut iv = [0x5au8; 16];
         iv[12..].copy_from_slice(&[0xff; 4]);
-        // Known answers from the RustCrypto ctr crate (Ctr128BE), incl. the full wrap.
+        // Known answers (Ctr128BE), incl. the full wrap: pins the counter width and order.
         let want = "92ce69c69190cc7cc9798d621d3db6cb0f1bbadd9a50ed3f0befa1318e490702";
         assert_eq!(hex(encrypt_private_key(&[7; 16], &iv, [0x11; 32])), want);
         let want = "3dffe69ca401ced4ad22342c9a920e845d92a0581ac0b63d42568957995480be";
