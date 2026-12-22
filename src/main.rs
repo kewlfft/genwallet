@@ -1,10 +1,6 @@
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 compile_error!("genwallet requires x86_64 with AVX2 (Intel Haswell / AMD Excavator or newer), built with target-cpu=native");
 
-#[cfg(feature = "mnemonic")]
-use bip32::XPrv;
-#[cfg(feature = "mnemonic")]
-use bip39::Mnemonic;
 use k256::{NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
 use k256::elliptic_curve::Generate;
 use k256::elliptic_curve::point::AffineCoordinates;
@@ -17,17 +13,14 @@ use ctr::Ctr128BE;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 
 use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
-#[cfg(feature = "mnemonic")]
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use clap::Parser;
-use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use rpassword::prompt_password;
 use std::thread::{self, Thread};
 use keccak_asm::{Digest, Keccak256};
-use indicatif::{ProgressBar, ProgressState, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 
 // The build target picks the hot path (AVX2 is required, see above). `ifma` (set by
 // build.rs): AVX-512 IFMA + BW, so the walk runs 8 lanes on `ifma_walk`; otherwise (AVX2
@@ -49,14 +42,6 @@ use glv::ScalarWalk as Walk;
 #[cfg(ifma)]
 use ifma_walk::Walker8 as Walk;
 use pattern::{Pattern, checksummed};
-
-/// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
-#[cfg(feature = "mnemonic")]
-static ETH_DERIVATION_PATH: LazyLock<bip32::DerivationPath> = LazyLock::new(|| {
-    "m/44'/60'/0'/0/0"
-        .parse()
-        .expect("static BIP44 Ethereum path")
-});
 
 #[inline(always)]
 fn address_from_keccak(hash: impl AsRef<[u8]>) -> [u8; 20] {
@@ -82,13 +67,6 @@ impl SimpleWallet {
             private_key,
             address: address_from_keccak(hash),
         }
-    }
-
-    #[cfg(feature = "mnemonic")]
-    fn from_mnemonic(mnemonic: &Mnemonic) -> Result<Self, Box<dyn std::error::Error>> {
-        let seed = mnemonic.to_seed("");
-        let xprv = XPrv::derive_from_path(&seed, &ETH_DERIVATION_PATH)?;
-        Ok(Self::new(SecretKey::from(xprv.private_key())))
     }
 
     fn to_bytes(&self) -> [u8; 32] {
@@ -137,11 +115,6 @@ struct Args {
 
     #[arg(short = 't', long = "threads")]
     threads: Option<usize>,
-
-    /// Search via BIP39 mnemonics (requires `--features mnemonic`)
-    #[cfg(feature = "mnemonic")]
-    #[arg(long = "show-mnemonic")]
-    show_mnemonic: bool,
 }
 
 fn hex(b: impl AsRef<[u8]>) -> String { b.as_ref().iter().map(|x| format!("{x:02x}")).collect() }
@@ -266,23 +239,6 @@ impl Search {
         }
     }
 
-    /// 12-word BIP39 mnemonics, one address each.
-    #[cfg(feature = "mnemonic")]
-    fn mnemonics(&self) {
-        let mut rng = rand::rng();
-        while !self.done() {
-            let mut entropy = [0u8; 16];
-            rng.fill_bytes(&mut entropy);
-            if let Ok(mnemonic) = Mnemonic::from_entropy(&entropy)
-                && let Ok(wallet) = SimpleWallet::from_mnemonic(&mnemonic)
-                && self.pattern.matches(&wallet.address)
-            {
-                self.report(&wallet, Some(&mnemonic.to_string()));
-            }
-            self.attempts.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     /// Searches on a GPU until enough wallets are found, one random key per launch.
     #[cfg(feature = "gpu")]
     fn gpu(&self, device: gpu::DeviceId) -> gpu::Result<()> {
@@ -307,7 +263,7 @@ impl Search {
         let wallet = SimpleWallet::new(SecretKey::from(key));
         // Always check the recovered key's own address, not just the walk's.
         if self.pattern.matches(&wallet.address) {
-            self.report(&wallet, None);
+            self.report(&wallet);
         } else {
             self.pb.suspend(|| eprintln!("GLV verify failed: key gives {} (which={which})", checksummed(&wallet.address)));
         }
@@ -315,7 +271,7 @@ impl Search {
 
     /// Claims a result slot, if any is left, then encrypts, saves and prints the wallet. One
     /// that cannot be saved is printed in full to stderr so it is not lost.
-    fn report(&self, wallet: &SimpleWallet, mnemonic: Option<&str>) {
+    fn report(&self, wallet: &SimpleWallet) {
         let idx = self.claimed.fetch_add(1, Ordering::Relaxed);
         if idx >= self.count {
             return;
@@ -323,18 +279,17 @@ impl Search {
         let result = save_encrypted_wallet(wallet, &self.password, &self.output_dir);
         let address = checksummed(&wallet.address);
         let key = hex(wallet.to_bytes());
-        let mnemonic = mnemonic.map_or(String::new(), |m| format!("\nMnemonic:   {m}"));
         self.pb.suspend(|| match result {
             Ok(path) => {
                 let key = if self.show_key { key } else { redact_private_key(&key) };
                 println!("\n🎉 Found wallet {} of {}", idx + 1, self.count);
-                println!("Address:    {address}\nPrivateKey: {key}{mnemonic}");
+                println!("Address:    {address}\nPrivateKey: {key}");
                 println!("Saved to:   {}\n---", path.display());
                 self.saved.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
                 eprintln!("\nError: could not save wallet {}: {e}", idx + 1);
-                eprintln!("Address:    {address}\nPrivateKey: {key}{mnemonic}");
+                eprintln!("Address:    {address}\nPrivateKey: {key}");
             }
         });
         self.reported.fetch_add(1, Ordering::Release);
@@ -343,17 +298,20 @@ impl Search {
 
     /// Shows progress until every wanted wallet is reported.
     fn monitor(&self) {
+        let start = Instant::now();
         loop {
             let found = self.reported.load(Ordering::Acquire);
             if found >= self.count {
                 break;
             }
-            // Expected attempts left; past ones do not count towards the next match.
-            let left = self.pattern.difficulty() * (self.count - found) as f64;
-            let attempts = self.attempts.load(Ordering::Relaxed);
-            self.pb.set_length(attempts.saturating_add(left as u64));
-            self.pb.set_position(attempts);
-            self.pb.set_message(format!("{found}/{}", self.count));
+            let attempts = self.attempts.load(Ordering::Relaxed) as f64;
+            let rate = attempts / start.elapsed().as_secs_f64();
+            // Expected time left; past attempts do not count towards the next match.
+            let eta = self.pattern.difficulty() * (self.count - found) as f64 / rate;
+            self.pb.set_message(format!(
+                "Attempts: {} | Found: {found}/{} | {}/s | ETA: {}",
+                format_metric(attempts), self.count, format_metric(rate), format_eta(eta)
+            ));
             thread::park_timeout(Duration::from_secs(1));
         }
         self.pb.finish_and_clear();
@@ -378,7 +336,7 @@ fn format_metric(n: f64) -> String {
 }
 
 fn format_eta(secs: f64) -> String {
-    if !secs.is_finite() || secs <= 0.0 {
+    if !secs.is_finite() {
         "∞".into()
     } else if secs < 60.0 {
         format!("{:.0}s", secs)
@@ -398,15 +356,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     (args.threads != Some(0)).ok_or("Thread count must be greater than 0")?;
     let pattern = Pattern::new(&args.start_pattern, &args.end_pattern, args.case_sensitive)?;
 
-    let output_dir = args.output_dir.map_or_else(
-        || {
-            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
-                .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
-                .map(|p| p.join("genwallet"))
-                .unwrap_or_else(|| PathBuf::from("/tmp/genwallet"))
-        },
-        PathBuf::from,
-    );
+    let output_dir = args.output_dir.map(PathBuf::from)
+        .or_else(|| {
+            let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+            Some(cache.or_else(|| Some(std::env::home_dir()?.join(".cache")))?.join("genwallet"))
+        })
+        .ok_or("No home directory to save wallets in: use --output-dir")?;
     fs::create_dir_all(&output_dir)?;
 
     let thread_count = args.threads.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
@@ -426,22 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.count, args.start_pattern, args.end_pattern
     );
 
-    let pb = ProgressBar::new(0).with_style(
-        ProgressStyle::with_template("[{elapsed_precise}] Attempts: {pos} | Found: {msg} | {per_sec} | ETA: {eta}")?
-            .with_key("pos", |state: &ProgressState, w: &mut dyn Write| {
-                write!(w, "{}", format_metric(state.pos() as f64)).unwrap()
-            })
-            .with_key("per_sec", |state: &ProgressState, w: &mut dyn Write| {
-                write!(w, "{}/s", format_metric(state.per_sec())).unwrap()
-            })
-            .with_key("eta", |state: &ProgressState, w: &mut dyn Write| {
-                write!(w, "{}", format_eta(state.eta().as_secs_f64())).unwrap()
-            }),
-    );
-    #[cfg(feature = "mnemonic")]
-    let show_mnemonic = args.show_mnemonic;
-    #[cfg(not(feature = "mnemonic"))]
-    let show_mnemonic = false;
+    let pb = ProgressBar::new_spinner().with_style(ProgressStyle::with_template("[{elapsed_precise}] {msg}")?);
 
     // Leaked: the threads use it until the process exits.
     let search: &'static Search = Box::leak(Box::new(Search {
@@ -449,7 +389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         count: args.count,
         password,
         output_dir,
-        show_key: args.show_key || show_mnemonic,
+        show_key: args.show_key,
         pb,
         main: thread::current(),
         attempts: AtomicU64::new(0),
@@ -460,16 +400,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let start_time = Instant::now();
     for _ in 0..thread_count {
-        thread::spawn(move || {
-            #[cfg(feature = "mnemonic")]
-            if show_mnemonic {
-                return search.mnemonics();
-            }
-            search.walk::<Walk>()
-        });
+        thread::spawn(|| search.walk::<Walk>());
     }
     #[cfg(feature = "gpu")]
-    if !args.no_gpu && !show_mnemonic {
+    if !args.no_gpu {
         for (device, name) in gpu::devices() {
             println!("Also using GPU {name}");
             thread::spawn(move || {
@@ -501,18 +435,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Well-known vector: `abandon ×11 about` at m/44'/60'/0'/0/0 → `0x9858effd…da94`.
-    #[cfg(feature = "mnemonic")]
-    #[test]
-    fn bip44_path_derives_secret_key() {
-        let mnemonic = Mnemonic::from_entropy(&[0u8; 16]).expect("entropy");
-        let wallet = SimpleWallet::from_mnemonic(&mnemonic).expect("derive");
-        assert_eq!(
-            hex(wallet.address),
-            "9858effd232b4033e47d90003d41ec34ecaeda94"
-        );
-    }
 
     /// Well-known vector: secp256k1 privkey `1` → `0x7e5f4552…5bdf`.
     #[test]

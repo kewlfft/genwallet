@@ -18,12 +18,6 @@ cargo build --release --features gpu
 
 The driver compiles the GPU kernel on first use, which can take about 10 seconds; the CPU searches meanwhile. A laptop with an i7-11800H and an NVIDIA T1200 does about 145M addresses/s on the CPU and 420M/s on both.
 
-Mnemonic search (`--show-mnemonic`) is optional:
-
-```bash
-cargo build --release --features mnemonic
-```
-
 ## Usage
 
 ```bash

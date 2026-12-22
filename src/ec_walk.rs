@@ -37,6 +37,10 @@ pub struct Affine {
 impl Affine {
     const ZERO: Self = Self { x: FieldElement::ZERO, y: FieldElement::ZERO };
 
+    fn normalize(&self) -> Self {
+        Self { x: self.x.normalize(), y: self.y.normalize() }
+    }
+
     /// `p` must not be the identity.
     pub fn from_point(p: &AffinePoint) -> Self {
         Self {
@@ -65,25 +69,15 @@ pub(crate) static TABLE: LazyLock<Vec<Affine>> = LazyLock::new(|| {
     table
 });
 
-/// `a + b` for `a ≠ ±b`, given `inv = 1 / (b.x − a.x)` and `b_y = ±b.y`.
+/// `a + b` for `a ≠ ±b`, given `inv = 1 / (b.x − a.x)` and `b_y = ±b.y`. `x` (magnitude ≤ 5)
+/// and `y` (≤ 3) come out unnormalized.
 #[inline(always)]
 fn add_with_inv(a: &Affine, b_x: &FieldElement, b_y: &FieldElement, inv: &FieldElement) -> Affine {
     // λ = (b_y − a_y) / (b_x − a_x); b_y has magnitude ≤ 2, so b_y − a_y has magnitude ≤ 4.
     let lambda = (*b_y - a.y) * inv;
-    // x3 = λ² − a_x − b_x
-    let x = (lambda.square() - a.x - b_x).normalize();
-    // y3 = λ·(a_x − x3) − a_y
-    let y = (lambda * (a.x - x) - a.y).normalize();
-    Affine { x, y }
-}
-
-/// Like [`add_with_inv`] but leaves `x` (magnitude ≤ 5) and `y` (≤ 3) unnormalized.
-#[inline(always)]
-fn add_with_inv_lazy(a: &Affine, b_x: &FieldElement, b_y: &FieldElement, inv: &FieldElement) -> Affine {
-    let lambda = (*b_y - a.y) * inv;
     // x3 = λ² − a_x − b_x: 1 + 2 + 2 = magnitude 5.
     let x = lambda.square() - a.x - b_x;
-    // a_x − x3 has magnitude 1 + 6 = 7 ≤ 8; y3 = 1 + 2 = 3.
+    // y3 = λ·(a_x − x3) − a_y: a_x − x3 has magnitude 1 + 6 = 7 ≤ 8; y3 = 1 + 2 = 3.
     let y = lambda * (a.x + x.negate(5)) - a.y;
     Affine { x, y }
 }
@@ -91,7 +85,6 @@ fn add_with_inv_lazy(a: &Affine, b_x: &FieldElement, b_y: &FieldElement, inv: &F
 /// Walks `start, start + G, start + 2G, …` one batch at a time.
 pub struct Walker {
     center: Affine,
-    table: &'static [Affine],
     /// Inverses of `x_j − x_C`, reused across batches.
     inv: Box<[FieldElement]>,
 }
@@ -102,7 +95,6 @@ impl Walker {
         let center = (*start + times_g(HALF)).to_affine();
         Self {
             center: Affine::from_point(&center),
-            table: &TABLE,
             inv: vec![FieldElement::ZERO; HALF + 1].into_boxed_slice(),
         }
     }
@@ -111,7 +103,7 @@ impl Walker {
     /// then advances to the next batch.
     pub fn next_batch(&mut self, out: &mut [Affine; BATCH]) {
         let c = self.center;
-        let table = self.table;
+        let table = &*TABLE;
         let inv = &mut self.inv;
 
         // Montgomery batch inversion of d_j = x_j − x_C. inv[j] holds the prefix product first.
@@ -137,13 +129,13 @@ impl Walker {
             let q = &table[j - 1];
             let inv_j = &inv[j - 1];
             if j < HALF {
-                out[HALF + j] = add_with_inv_lazy(&c, &q.x, &q.y, inv_j);
+                out[HALF + j] = add_with_inv(&c, &q.x, &q.y, inv_j);
             }
-            out[HALF - j] = add_with_inv_lazy(&c, &q.x, &(-q.y), inv_j);
+            out[HALF - j] = add_with_inv(&c, &q.x, &(-q.y), inv_j);
         }
 
         let step = &table[HALF];
-        self.center = add_with_inv(&c, &step.x, &step.y, &inv[HALF]);
+        self.center = add_with_inv(&c, &step.x, &step.y, &inv[HALF]).normalize();
     }
 
     pub fn new_batch_buffer() -> Box<[Affine; BATCH]> {
@@ -159,10 +151,6 @@ mod tests {
     use super::*;
     use k256::Scalar;
 
-    fn normalized(p: &Affine) -> Affine {
-        Affine { x: p.x.normalize(), y: p.y.normalize() }
-    }
-
     #[test]
     fn walk_matches_scalar_multiplication() {
         let k0 = Scalar::from(0x1234_5678_9abc_def0u64) * Scalar::from(0xfedc_ba98_7654_3210u64);
@@ -174,13 +162,13 @@ mod tests {
             for i in [0usize, 1, 2, HALF - 1, HALF, HALF + 1, BATCH - 2, BATCH - 1] {
                 let k = k0 + Scalar::from(batch * BATCH as u64 + i as u64);
                 let want = Affine::from_point(&(ProjectivePoint::GENERATOR * k).to_affine());
-                assert_eq!(normalized(&out[i]), want, "batch {batch} index {i}");
+                assert_eq!(out[i].normalize(), want, "batch {batch} index {i}");
             }
         }
         // Every point in the last batch, against a projective walk.
         let mut p = start + ProjectivePoint::GENERATOR * Scalar::from(2 * BATCH as u64);
         for (i, got) in out.iter().enumerate() {
-            assert_eq!(normalized(got), Affine::from_point(&p.to_affine()), "index {i}");
+            assert_eq!(got.normalize(), Affine::from_point(&p.to_affine()), "index {i}");
             p += AffinePoint::GENERATOR;
         }
     }
