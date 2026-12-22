@@ -16,9 +16,9 @@
 
 use core::arch::x86_64::*;
 
-use k256::{ProjectivePoint, Scalar};
+use k256::ProjectivePoint;
 
-use crate::ec_walk::{Affine, FieldElement, HALF, TABLE};
+use crate::ec_walk::{Affine, FieldElement, HALF, TABLE, times_g};
 use crate::glv::{self, GlvWalk, from_limbs, limbs};
 use crate::keccak_x8::keccak256_x8;
 
@@ -243,7 +243,7 @@ impl Walk {
         let table = |f: fn(&Affine) -> FieldElement| -> Vec<[u64; 5]> {
             TABLE.iter().map(|a| limbs52(&limbs(&f(a)))).collect()
         };
-        let half_g = ProjectivePoint::GENERATOR * Scalar::from(HALF as u64);
+        let half_g = times_g(HALF);
         let centers = starts.map(|p| Affine::from_point(&(p + half_g).to_affine()));
         Self {
             cx: from_lane_words(&centers.map(|c| limbs(&c.x))),
@@ -355,6 +355,7 @@ fn glv_hashes(x: &Fe, y: &Fe, beta: &Fe, out: &mut [[[u8; 32]; LANES]; glv::PER_
 mod tests {
     use super::*;
     use crate::ec_walk::{BATCH, Walker};
+    use k256::Scalar;
 
     /// Every point of 2 batches in all 8 lanes, and the derived GLV coordinates and Keccak
     /// lanes, against the scalar walk and k256.

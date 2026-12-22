@@ -46,19 +46,23 @@ impl Affine {
     }
 }
 
+/// `start + i·step` for `i in 0..n`; none may be the identity.
+pub(crate) fn affine_run(start: ProjectivePoint, step: ProjectivePoint, n: usize) -> Vec<Affine> {
+    let step = step.to_affine();
+    let points: Vec<_> = std::iter::successors(Some(start), |p| Some(*p + step)).take(n).collect();
+    <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(points.as_slice()).iter().map(Affine::from_point).collect()
+}
+
+/// `k·G`.
+pub(crate) fn times_g(k: usize) -> ProjectivePoint {
+    ProjectivePoint::GENERATOR * k256::Scalar::from(k as u64)
+}
+
 /// `TABLE[j-1] = j·G` for `j in 1..=HALF`, and `TABLE[HALF] = BATCH·G`.
-pub(crate) static TABLE: LazyLock<Box<[Affine]>> = LazyLock::new(|| {
-    let mut pts = Vec::with_capacity(HALF + 1);
-    let mut p = ProjectivePoint::GENERATOR;
-    for _ in 0..HALF {
-        pts.push(p);
-        p += AffinePoint::GENERATOR;
-    }
-    pts.push(ProjectivePoint::GENERATOR * k256::Scalar::from(BATCH as u64));
-    <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(pts.as_slice())
-        .iter()
-        .map(Affine::from_point)
-        .collect()
+pub(crate) static TABLE: LazyLock<Vec<Affine>> = LazyLock::new(|| {
+    let mut table = affine_run(times_g(1), times_g(1), HALF);
+    table.push(Affine::from_point(&times_g(BATCH).to_affine()));
+    table
 });
 
 /// `a + b` for `a ≠ ±b`, given `inv = 1 / (b.x − a.x)` and `b_y = ±b.y`.
@@ -95,7 +99,7 @@ pub struct Walker {
 impl Walker {
     /// The first batch begins at `start` (offset 0).
     pub fn new(start: &ProjectivePoint) -> Self {
-        let center = (*start + ProjectivePoint::GENERATOR * k256::Scalar::from(HALF as u64)).to_affine();
+        let center = (*start + times_g(HALF)).to_affine();
         Self {
             center: Affine::from_point(&center),
             table: &TABLE,

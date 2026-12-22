@@ -37,6 +37,8 @@ use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 mod ec_walk;
 #[cfg_attr(ifma, allow(dead_code))]
 mod glv;
+#[cfg(feature = "gpu")]
+mod gpu;
 #[cfg(ifma)]
 mod ifma_walk;
 mod keccak_x8;
@@ -46,7 +48,7 @@ use glv::GlvWalk;
 use glv::ScalarWalk as Walk;
 #[cfg(ifma)]
 use ifma_walk::Walker8 as Walk;
-use pattern::Pattern;
+use pattern::{Pattern, checksummed};
 
 /// BIP44 Ethereum account 0: `m/44'/60'/0'/0/0`.
 #[cfg(feature = "mnemonic")]
@@ -107,6 +109,15 @@ struct Args {
 
     #[arg(short = 'e', long = "end", default_value = "")]
     end_pattern: String,
+
+    /// Match the letter case of the pattern too (EIP-55 checksum)
+    #[arg(short = 'c', long = "case-sensitive")]
+    case_sensitive: bool,
+
+    /// Search on the CPU only
+    #[cfg(feature = "gpu")]
+    #[arg(long = "no-gpu")]
+    no_gpu: bool,
 
     /// Print the full private key (default: redacted)
     #[arg(long = "show-key")]
@@ -244,9 +255,8 @@ impl Search {
             let mut matched = false;
             while !matched && !self.done() {
                 matched = walk.next_hashes(|lane, i, which, hash| {
-                    let addr = address_from_keccak(hash);
-                    self.pattern.matches(&addr) && {
-                        self.on_match(&addr, &bases[lane], offset + i as u64, which);
+                    self.pattern.matches(&address_from_keccak(hash)) && {
+                        self.on_match(&bases[lane], offset + i as u64, which);
                         true
                     }
                 });
@@ -273,18 +283,33 @@ impl Search {
         }
     }
 
+    /// Searches on a GPU until enough wallets are found, one random key per launch.
+    #[cfg(feature = "gpu")]
+    fn gpu(&self, device: gpu::DeviceId) -> gpu::Result<()> {
+        let mut gpu = gpu::Gpu::new(device, gpu::SEARCH)?;
+        while !self.done() {
+            let base = random_scalar();
+            let hits = gpu.launch(&self.pattern, &base, |addrs| {
+                self.attempts.fetch_add(addrs, Ordering::Relaxed);
+            })?;
+            // Only one: the others' private keys would be related to it.
+            if let Some(hit) = hits.first() {
+                self.on_match(&base, hit.offset, hit.which as u8);
+            }
+        }
+        Ok(())
+    }
+
     /// Recovers, checks and reports the key of a matching candidate.
-    fn on_match(&self, addr: &[u8; 20], base: &Scalar, offset: u64, which: u8) {
+    fn on_match(&self, base: &Scalar, offset: u64, which: u8) {
         let key = glv::recover_scalar(base, offset, which);
         let Some(key) = NonZeroScalar::new(key).into_option() else { return };
         let wallet = SimpleWallet::new(SecretKey::from(key));
-        // Always reconcile: the hashed walk coordinates must give the recovered key's address.
-        if wallet.address == *addr {
+        // Always check the recovered key's own address, not just the walk's.
+        if self.pattern.matches(&wallet.address) {
             self.report(&wallet, None);
         } else {
-            self.pb.suspend(|| {
-                eprintln!("GLV verify failed (which={which}): hashed 0x{} vs key 0x{}", hex(addr), hex(wallet.address));
-            });
+            self.pb.suspend(|| eprintln!("GLV verify failed: key gives {} (which={which})", checksummed(&wallet.address)));
         }
     }
 
@@ -296,20 +321,20 @@ impl Search {
             return;
         }
         let result = save_encrypted_wallet(wallet, &self.password, &self.output_dir);
-        let address = hex(wallet.address);
+        let address = checksummed(&wallet.address);
         let key = hex(wallet.to_bytes());
         let mnemonic = mnemonic.map_or(String::new(), |m| format!("\nMnemonic:   {m}"));
         self.pb.suspend(|| match result {
             Ok(path) => {
                 let key = if self.show_key { key } else { redact_private_key(&key) };
                 println!("\n🎉 Found wallet {} of {}", idx + 1, self.count);
-                println!("Address:    0x{address}\nPrivateKey: {key}{mnemonic}");
+                println!("Address:    {address}\nPrivateKey: {key}{mnemonic}");
                 println!("Saved to:   {}\n---", path.display());
                 self.saved.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
                 eprintln!("\nError: could not save wallet {}: {e}", idx + 1);
-                eprintln!("Address:    0x{address}\nPrivateKey: {key}{mnemonic}");
+                eprintln!("Address:    {address}\nPrivateKey: {key}{mnemonic}");
             }
         });
         self.reported.fetch_add(1, Ordering::Release);
@@ -324,7 +349,7 @@ impl Search {
                 break;
             }
             // Expected attempts left; past ones do not count towards the next match.
-            let left = 16f64.powi(self.pattern.len as i32) * (self.count - found) as f64;
+            let left = self.pattern.difficulty() * (self.count - found) as f64;
             let attempts = self.attempts.load(Ordering::Relaxed);
             self.pb.set_length(attempts.saturating_add(left as u64));
             self.pb.set_position(attempts);
@@ -371,7 +396,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     (args.count > 0).ok_or("Number of wallets must be greater than 0")?;
     (args.threads != Some(0)).ok_or("Thread count must be greater than 0")?;
-    let pattern = Pattern::new(&args.start_pattern, &args.end_pattern)?;
+    let pattern = Pattern::new(&args.start_pattern, &args.end_pattern, args.case_sensitive)?;
 
     let output_dir = args.output_dir.map_or_else(
         || {
@@ -398,7 +423,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "Searching for {} wallet(s) with address starting with '{}' and ending with '{}' using {thread_count} threads",
-        args.count, args.start_pattern.to_lowercase(), args.end_pattern.to_lowercase()
+        args.count, args.start_pattern, args.end_pattern
     );
 
     let pb = ProgressBar::new(0).with_style(
@@ -442,6 +467,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             search.walk::<Walk>()
         });
+    }
+    #[cfg(feature = "gpu")]
+    if !args.no_gpu && !show_mnemonic {
+        for (device, name) in gpu::devices() {
+            println!("Also using GPU {name}");
+            thread::spawn(move || {
+                if let Err(e) = search.gpu(device) {
+                    search.pb.suspend(|| eprintln!("GPU {name} stopped: {e}"));
+                }
+            });
+        }
     }
     search.monitor();
 

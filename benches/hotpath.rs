@@ -30,8 +30,10 @@ mod pattern;
 
 use glv::{GlvWalk, ScalarWalk};
 
-const WARMUP: Duration = Duration::from_secs(1);
-const MEASURE: Duration = Duration::from_secs(3);
+const WARMUP: Duration = Duration::from_millis(200);
+/// The fastest of `ROUNDS` slices counts: interruptions and clock dips only slow one down.
+const SLICE: Duration = Duration::from_millis(200);
+const ROUNDS: usize = 5;
 
 fn bases<W: GlvWalk>() -> Vec<Scalar> {
     (0..W::LANES as u64).map(|l| Scalar::from(0x1234_5678 + 97 * l)).collect()
@@ -41,10 +43,10 @@ fn walk<W: GlvWalk>() -> W {
     W::new(&bases::<W>().iter().map(|k| ProjectivePoint::GENERATOR * k).collect::<Vec<_>>())
 }
 
-/// (addresses, addresses/s) of a search for "dead", as main.rs does it.
-fn run<W: GlvWalk>(mut walk: W) -> (u64, f64) {
+/// Addresses/s of a search for "dead", as main.rs does it.
+fn run<W: GlvWalk>(mut walk: W) -> f64 {
     let bases = bases::<W>();
-    let pattern = pattern::Pattern::new("dead", "").unwrap();
+    let pattern = pattern::Pattern::new("dead", "", false).unwrap();
     measure(|| {
         walk.next_hashes(|lane, i, which, hash| {
             if pattern.matches(hash[12..].try_into().unwrap()) {
@@ -56,47 +58,31 @@ fn run<W: GlvWalk>(mut walk: W) -> (u64, f64) {
     })
 }
 
-/// Warms `step` up for `WARMUP`, then runs it for `MEASURE`: (addresses, addresses/s).
-fn measure(mut step: impl FnMut() -> u64) -> (u64, f64) {
-    let warm_deadline = Instant::now() + WARMUP;
-    while Instant::now() < warm_deadline {
-        step();
-    }
-    let mut total = 0u64;
-    let start = Instant::now();
-    let deadline = start + MEASURE;
-    while Instant::now() < deadline {
-        total += step();
-    }
-    (total, total as f64 / start.elapsed().as_secs_f64())
-}
-
-fn row(label: &str, addrs: u64, rate: f64, baseline: f64) {
-    let mult = rate / baseline;
-    println!(
-        "{:<36} {:>12}  {:>12.0}  {:>6.2}×",
-        label, addrs, rate, mult
-    );
+/// Addresses/s of `step`, which returns how many it hashed.
+fn measure(mut step: impl FnMut() -> u64) -> f64 {
+    let mut slice = |length| {
+        let (start, mut total) = (Instant::now(), 0);
+        while start.elapsed() < length {
+            total += step();
+        }
+        total as f64 / start.elapsed().as_secs_f64()
+    };
+    slice(WARMUP);
+    (0..ROUNDS).map(|_| slice(SLICE)).fold(0.0, f64::max)
 }
 
 fn main() {
-    println!("genwallet hot-path bench (GLV×6, single thread, warmup={WARMUP:?} measure={MEASURE:?})");
-    println!();
-    println!("{:<36} {:>12}  {:>12}  {:>7}", "variant", "addrs", "addr/s", "vs avx2");
-    println!("{}", "-".repeat(78));
-
     let mut avx2: ScalarWalk = walk();
     avx2.hash = keccak_x8::keccak256_x8_avx2;
-    let (a0, r0) = run(avx2);
-    row("affine walk + x8 avx2", a0, r0, r0);
+    let mut rows = vec![("affine walk + x8 avx2", run(avx2))];
     #[cfg(target_feature = "avx512f")]
-    {
-        let (a, r) = run(walk::<ScalarWalk>());
-        row("affine walk + x8 avx512", a, r, r0);
-    }
+    rows.push(("affine walk + x8 avx512", run(walk::<ScalarWalk>())));
     #[cfg(ifma)]
-    {
-        let (a, r) = run(walk::<ifma_walk::Walker8>());
-        row("ifma walk ×8 + x8 avx512", a, r, r0);
+    rows.push(("ifma walk ×8 + x8 avx512", run(walk::<ifma_walk::Walker8>())));
+
+    println!("genwallet hot path (GLV×6, single thread, best of {ROUNDS} × {SLICE:?})\n");
+    println!("{:<28} {:>12}  {:>7}", "variant", "addr/s", "vs avx2");
+    for (label, rate) in &rows {
+        println!("{label:<28} {rate:>12.0}  {:>6.2}×", rate / rows[0].1);
     }
 }
