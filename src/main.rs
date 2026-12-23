@@ -3,22 +3,24 @@ compile_error!("genwallet requires x86_64 with AVX2 (Intel Haswell / AMD Excavat
 
 use k256::{NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
 use k256::elliptic_curve::Generate;
-use k256::elliptic_curve::point::AffineCoordinates;
+use k256::elliptic_curve::sec1::ToSec1Point;
 
 use rand::distr::{Alphanumeric, SampleString};
-use rand::Rng;
 use scrypt::{scrypt, Params as ScryptParams};
 use aes::Aes128;
 use ctr::Ctr128BE;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 
-use std::sync::atomic::{AtomicUsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 use clap::Parser;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use rpassword::prompt_password;
-use std::thread::{self, Thread};
+use std::thread;
 use keccak_asm::{Digest, Keccak256};
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -41,7 +43,13 @@ use glv::GlvWalk;
 use glv::ScalarWalk as Walk;
 #[cfg(ifma)]
 use ifma_walk::Walker8 as Walk;
-use pattern::{Pattern, checksummed};
+use pattern::{Pattern, checksummed, hex};
+
+/// Prints a line to `stdout` or `stderr`. A closed pipe must not end the search as `println!`
+/// would: found wallets are still saved.
+macro_rules! say {
+    ($to:ident, $($arg:tt)*) => { let _ = writeln!(std::io::$to(), $($arg)*); }
+}
 
 #[inline(always)]
 fn address_from_keccak(hash: impl AsRef<[u8]>) -> [u8; 20] {
@@ -50,28 +58,8 @@ fn address_from_keccak(hash: impl AsRef<[u8]>) -> [u8; 20] {
         .expect("keccak digest is 32 bytes")
 }
 
-struct SimpleWallet {
-    private_key: SecretKey,
-    address: [u8; 20],
-}
-
-impl SimpleWallet {
-    fn new(private_key: SecretKey) -> Self {
-        let public_key = private_key.public_key();
-        let point = public_key.as_affine();
-        let mut hasher = Keccak256::new();
-        hasher.update(point.x());
-        hasher.update(point.y());
-        let hash = hasher.finalize();
-        Self {
-            private_key,
-            address: address_from_keccak(hash),
-        }
-    }
-
-    fn to_bytes(&self) -> [u8; 32] {
-        self.private_key.to_bytes().into()
-    }
+fn address(key: &SecretKey) -> [u8; 20] {
+    address_from_keccak(Keccak256::digest(&key.public_key().to_sec1_point(false).as_bytes()[1..]))
 }
 
 #[derive(Parser, Debug)]
@@ -108,7 +96,7 @@ struct Args {
     ask_password: bool,
 
     #[arg(short = 'o', long = "output-dir")]
-    output_dir: Option<String>,
+    output_dir: Option<PathBuf>,
 
     #[arg(short = 'n', long = "wallets", default_value = "1")]
     count: usize,
@@ -117,44 +105,29 @@ struct Args {
     threads: Option<usize>,
 }
 
-fn hex(b: impl AsRef<[u8]>) -> String { b.as_ref().iter().map(|x| format!("{x:02x}")).collect() }
-
 fn redact_private_key(private_key: &str) -> String {
     format!("{}...{}", &private_key[..4], &private_key[private_key.len() - 4..])
 }
 
-fn save_encrypted_wallet(
-    wallet: &SimpleWallet,
-    password: &str,
-    output_dir: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let addr = hex(wallet.address);
+fn save_encrypted_wallet(key: &SecretKey, salt: &[u8; 32], derived_key: &[u8; 32], output_dir: &Path) -> std::io::Result<PathBuf> {
+    let addr = hex(address(key));
     let file_path = output_dir.join(format!("{addr}.json"));
-    let private_key_bytes = wallet.to_bytes();
+    let iv: [u8; 16] = rand::random();
 
-    let mut rng = rand::rng();
-    let mut salt = [0u8; 32];
-    let mut iv = [0u8; 16];
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut iv);
-
-    // ethers.js-compatible scrypt: n=2^18=262144, r=8, p=1
-    let mut derived_key = [0u8; 32];
-    let scrypt_params = ScryptParams::new(18, 8, 1).unwrap();
-    scrypt(password.as_bytes(), &salt, &scrypt_params, &mut derived_key).unwrap();
-
-    let ciphertext = encrypt_private_key(derived_key[..16].try_into().unwrap(), &iv, private_key_bytes);
+    let ciphertext = encrypt_private_key(derived_key[..16].try_into().unwrap(), &iv, key.to_bytes().into());
 
     let mut mac_hasher = Keccak256::new();
     mac_hasher.update(&derived_key[16..32]);
     mac_hasher.update(&ciphertext);
     let mac = mac_hasher.finalize();
 
-    let id = keystore_id(&mut rng);
+    let id = keystore_id();
 
     // serde_json's pretty layout (keys sorted), as earlier versions wrote it.
     let (ct, iv, salt, mac) = (hex(ciphertext), hex(iv), hex(salt), hex(mac));
-    fs::write(&file_path, format!(
+    // Like geth, readable by the owner only.
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file_path)?;
+    file.write_all(format!(
         r#"{{
   "address": "0x{addr}",
   "crypto": {{
@@ -176,8 +149,15 @@ fn save_encrypted_wallet(
   "id": "{id}",
   "version": 3
 }}"#
-    ))?;
+    ).as_bytes())?;
     Ok(file_path)
+}
+
+/// Keystore encryption key (ethers.js-compatible scrypt: n=2^18=262144, r=8, p=1).
+fn derive_key(password: &str, salt: &[u8; 32]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    scrypt(password.as_bytes(), salt, &ScryptParams::new(18, 8, 1).unwrap(), &mut key).unwrap();
+    key
 }
 
 /// AES-128-CTR as Web3 keystores define it: the whole 16-byte IV is the big-endian counter.
@@ -187,37 +167,35 @@ fn encrypt_private_key(key: &[u8; 16], iv: &[u8; 16], mut private_key: [u8; 32])
 }
 
 /// Random (v4) UUID: geth and foundry refuse a keystore whose `id` is not one.
-fn keystore_id(rng: &mut impl Rng) -> String {
-    let mut b = [0u8; 16];
-    rng.fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex(b);
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+fn keystore_id() -> String {
+    let h = hex(rand::random::<[u8; 16]>());
+    let variant = ["8", "9", "a", "b"][rand::random_range(0..4)];
+    format!("{}-{}-4{}-{variant}{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..])
+}
+
+/// A found wallet, saved or not.
+struct Found {
+    address: String,
+    key: String,
+    saved: std::io::Result<PathBuf>,
 }
 
 /// Everything the search threads share.
 struct Search {
     pattern: Pattern,
-    count: usize,
-    password: String,
-    output_dir: PathBuf,
-    show_key: bool,
     pb: ProgressBar,
-    /// Woken by [`Search::report`].
-    main: Thread,
     attempts: AtomicU64,
     /// GPUs whose driver is still compiling the kernel.
     compiling: AtomicUsize,
-    /// Result slots claimed, then wallets reported and wallets saved.
-    claimed: AtomicUsize,
-    reported: AtomicUsize,
-    saved: AtomicUsize,
+    /// Set once enough wallets are found.
+    done: AtomicBool,
+    /// Checked keys, taken by [`Search::save`].
+    found: SyncSender<SecretKey>,
 }
 
 impl Search {
     fn done(&self) -> bool {
-        self.claimed.load(Ordering::Relaxed) >= self.count
+        self.done.load(Ordering::Relaxed)
     }
 
     /// Walks from random keys until enough wallets are found. Every match starts over from
@@ -243,87 +221,75 @@ impl Search {
 
     /// Searches on a GPU until enough wallets are found, one random key per launch.
     #[cfg(feature = "gpu")]
-    fn gpu(&self, device: gpu::DeviceId) -> gpu::Result<()> {
+    fn gpu(&self, device: gpu::Device) -> gpu::Result<()> {
         self.compiling.fetch_add(1, Ordering::Relaxed);
         let gpu = gpu::Gpu::new(device, gpu::SEARCH);
         self.compiling.fetch_sub(1, Ordering::Relaxed);
-        let mut gpu = gpu?;
+        let gpu = gpu?;
         while !self.done() {
             let base = random_scalar();
             let hits = gpu.launch(&self.pattern, &base, |addrs| {
                 self.attempts.fetch_add(addrs, Ordering::Relaxed);
             })?;
             // Only one: the others' private keys would be related to it.
-            if let Some(hit) = hits.first() {
-                self.on_match(&base, hit.offset, hit.which as u8);
+            if let Some(&hit) = hits.first() {
+                self.on_match(&base, hit / 6, (hit % 6) as u8);
             }
         }
         Ok(())
     }
 
-    /// Recovers, checks and reports the key of a matching candidate.
+    /// Recovers, checks and hands over the key of a matching candidate.
     fn on_match(&self, base: &Scalar, offset: u64, which: u8) {
-        let key = glv::recover_scalar(base, offset, which);
-        let Some(key) = NonZeroScalar::new(key).into_option() else { return };
-        let wallet = SimpleWallet::new(SecretKey::from(key));
+        let key = NonZeroScalar::new(glv::recover_scalar(base, offset, which)).expect("nonzero");
+        let key = SecretKey::from(key);
         // Always check the recovered key's own address, not just the walk's.
-        if self.pattern.matches(&wallet.address) {
-            self.report(&wallet);
+        let address = address(&key);
+        if self.pattern.matches(&address) {
+            // Blocks until the saver takes it; fails once it has enough.
+            let _ = self.found.send(key);
         } else {
-            self.pb.suspend(|| eprintln!("GLV verify failed: key gives {} (which={which})", checksummed(&wallet.address)));
+            self.pb.suspend(|| { say!(stderr, "GLV verify failed: key gives {} (which={which})", checksummed(&address)); });
         }
     }
 
-    /// Claims a result slot, if any is left, then encrypts, saves and prints the wallet. One
-    /// that cannot be saved is printed in full to stderr so it is not lost.
-    fn report(&self, wallet: &SimpleWallet) {
-        let idx = self.claimed.fetch_add(1, Ordering::Relaxed);
-        if idx >= self.count {
-            return;
+    /// Saves the first `count` keys. On its own thread, which prints nothing: paused output
+    /// must not hold up saving.
+    fn save(&self, keys: Receiver<SecretKey>, count: usize, password: &str, output_dir: &Path, results: Sender<Found>) {
+        // One scrypt per run: its wallets share the password, so also the salt. Each has its own IV.
+        let salt: [u8; 32] = rand::random();
+        let mut derived_key = None;
+        for (i, key) in (1..=count).zip(keys) {
+            self.done.store(i == count, Ordering::Relaxed);
+            let derived_key = derived_key.get_or_insert_with(|| derive_key(password, &salt));
+            let saved = save_encrypted_wallet(&key, &salt, derived_key, output_dir);
+            let _ = results.send(Found { address: checksummed(&address(&key)), key: hex(key.to_bytes()), saved });
         }
-        let result = save_encrypted_wallet(wallet, &self.password, &self.output_dir);
-        let address = checksummed(&wallet.address);
-        let key = hex(wallet.to_bytes());
-        self.pb.suspend(|| match result {
-            Ok(path) => {
-                let key = if self.show_key { key } else { redact_private_key(&key) };
-                println!("\n🎉 Found wallet {} of {}", idx + 1, self.count);
-                println!("Address:    {address}\nPrivateKey: {key}");
-                println!("Saved to:   {}\n---", path.display());
-                self.saved.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => {
-                eprintln!("\nError: could not save wallet {}: {e}", idx + 1);
-                eprintln!("Address:    {address}\nPrivateKey: {key}");
-            }
-        });
-        self.reported.fetch_add(1, Ordering::Release);
-        self.main.unpark();
     }
 
-    /// Shows progress until every wanted wallet is reported.
-    fn monitor(&self) {
-        let (mut last, mut seen, mut rate) = (Instant::now(), 0.0, 0.0);
-        while self.reported.load(Ordering::Acquire) < self.count {
-            thread::park_timeout(Duration::from_secs(1));
-            let dt = last.elapsed().as_secs_f64();
-            last = Instant::now();
+    /// Waits for the next wallet, showing progress every second. `left`: wallets still wanted.
+    fn next_wallet(&self, results: &Receiver<Found>, left: usize, count: usize) -> Found {
+        let (mut seen, mut rate) = (self.attempts.load(Ordering::Relaxed) as f64, 0.0);
+        loop {
+            let start = Instant::now();
+            if let Ok(found) = results.recv_timeout(Duration::from_secs(1)) {
+                return found;
+            }
+            let dt = start.elapsed().as_secs_f64();
             let attempts = self.attempts.load(Ordering::Relaxed) as f64;
             // The current speed, smoothed over about 3 seconds.
             let weight = if rate == 0.0 { 1.0 } else { 1.0 - (-dt / 3.0).exp() };
             rate += ((attempts - seen) / dt - rate) * weight;
             seen = attempts;
-            let found = self.reported.load(Ordering::Acquire);
             // Expected time left; past attempts do not count towards the next match.
-            let eta = self.pattern.difficulty() * (self.count - found) as f64 / rate;
+            let eta = self.pattern.difficulty() * left as f64 / rate;
             let compiling = self.compiling.load(Ordering::Relaxed) > 0;
             self.pb.set_message(format!(
-                "Attempts: {} | Found: {found}/{} | {}/s | ETA: {}{}",
-                format_metric(attempts), self.count, format_metric(rate), format_eta(eta),
+                "Attempts: {} | Found: {}/{count} | {}/s | ETA: {}{}",
+                format_metric(attempts), count - left, format_metric(rate), format_eta(eta),
                 if compiling { " | GPU code compiling (first run only)" } else { "" }
             ));
         }
-        self.pb.finish_and_clear();
     }
 }
 
@@ -365,7 +331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     (args.threads != Some(0)).ok_or("Thread count must be greater than 0")?;
     let pattern = Pattern::new(&args.start_pattern, &args.end_pattern, args.case_sensitive)?;
 
-    let output_dir = args.output_dir.map(PathBuf::from)
+    let output_dir = args.output_dir
         .or_else(|| {
             let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
             Some(cache.or_else(|| Some(std::env::home_dir()?.join(".cache")))?.join("genwallet"))
@@ -380,32 +346,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, true) => prompt_password("Enter password to encrypt wallets: ")?,
         (None, false) => {
             let random_password = Alphanumeric.sample_string(&mut rand::rng(), 16);
-            println!("Generated random password: {random_password}");
+            // Must be seen: without it the keystores cannot be opened.
+            writeln!(std::io::stdout(), "Generated random password: {random_password}")?;
             random_password
         }
     };
 
-    println!(
+    say!(
+        stdout,
         "Searching for {} wallet(s) with address starting with '{}' and ending with '{}' using {thread_count} threads",
         args.count, args.start_pattern, args.end_pattern
     );
 
     let pb = ProgressBar::new_spinner().with_style(ProgressStyle::with_template("[{elapsed_precise}] {msg}")?);
 
+    let (found, keys) = sync_channel(0);
     // Leaked: the threads use it until the process exits.
     let search: &'static Search = Box::leak(Box::new(Search {
         pattern,
-        count: args.count,
-        password,
-        output_dir,
-        show_key: args.show_key,
         pb,
-        main: thread::current(),
         attempts: AtomicU64::new(0),
         compiling: AtomicUsize::new(0),
-        claimed: AtomicUsize::new(0),
-        reported: AtomicUsize::new(0),
-        saved: AtomicUsize::new(0),
+        done: AtomicBool::new(false),
+        found,
     }));
 
     let start_time = Instant::now();
@@ -415,28 +378,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     if !args.no_gpu {
         for (device, name) in gpu::devices() {
-            println!("Also using GPU {name}");
+            say!(stdout, "Also using GPU {name}");
             thread::spawn(move || {
                 if let Err(e) = search.gpu(device) {
-                    search.pb.suspend(|| eprintln!("GPU {name} stopped: {e}"));
+                    search.pb.suspend(|| { say!(stderr, "GPU {name} stopped: {e}"); });
                 }
             });
         }
     }
-    search.monitor();
+
+    let (results_tx, results) = channel();
+    let save_dir = output_dir.clone();
+    thread::spawn(move || search.save(keys, args.count, &password, &save_dir, results_tx));
+    let mut saved = 0;
+    for i in 1..=args.count {
+        let found = search.next_wallet(&results, args.count + 1 - i, args.count);
+        let (address, key) = (found.address, found.key);
+        search.pb.suspend(|| match found.saved {
+            Ok(path) => {
+                let key = if args.show_key { key } else { redact_private_key(&key) };
+                say!(stdout, "\n🎉 Found wallet {i} of {}", args.count);
+                say!(stdout, "Address:    {address}\nPrivateKey: {key}\nSaved to:   {}\n---", path.display());
+                saved += 1;
+            }
+            // Printed in full so that it is not lost.
+            Err(e) => {
+                say!(stderr, "\nError: could not save wallet {i}: {e}\nAddress:    {address}\nPrivateKey: {key}");
+            }
+        });
+    }
+    search.pb.finish_and_clear();
 
     let elapsed = start_time.elapsed();
     let attempts = search.attempts.load(Ordering::Relaxed);
-    let saved = search.saved.load(Ordering::Relaxed);
 
-    println!("\n=== Summary ===");
-    println!("Generated {saved} wallet(s) successfully");
-    println!("Total attempts: {}M", attempts / 1_000_000);
-    println!("Average rate: {:.0}K attempts/second", attempts as f64 / elapsed.as_secs_f64() / 1e3);
+    say!(stdout, "\n=== Summary ===");
+    say!(stdout, "Generated {saved} wallet(s) successfully");
+    say!(stdout, "Total attempts: {}M", attempts / 1_000_000);
+    say!(stdout, "Average rate: {:.0}K attempts/second", attempts as f64 / elapsed.as_secs_f64() / 1e3);
     if args.count > 1 && saved == args.count {
-        println!("All wallets saved to: {}", search.output_dir.display());
+        say!(stdout, "All wallets saved to: {}", output_dir.display());
     }
-    println!("\nTotal time: {elapsed:.2?}");
+    say!(stdout, "\nTotal time: {elapsed:.2?}");
 
     (saved == args.count).ok_or_else(|| format!("Saved {saved} of {} wallet(s)", args.count))?;
     Ok(())
@@ -451,9 +434,9 @@ mod tests {
     fn ethereum_address_privkey_one() {
         let mut bytes = [0u8; 32];
         bytes[31] = 1;
-        let wallet = SimpleWallet::new(SecretKey::from_slice(&bytes).unwrap());
+        let key = SecretKey::from_slice(&bytes).unwrap();
         assert_eq!(
-            hex(wallet.address),
+            hex(address(&key)),
             "7e5f4552091a69125d5dfcb7b8c2659029395bdf"
         );
     }
@@ -468,8 +451,8 @@ mod tests {
         assert!(!walk.next_hashes(|_, _, _, _| false));
         walk.next_hashes(|lane, i, which, hash| {
             let k = glv::recover_scalar(&bases[lane], (ec_walk::BATCH + i) as u64, which);
-            let wallet = SimpleWallet::new(SecretKey::from(NonZeroScalar::new(k).expect("nonzero")));
-            assert_eq!(wallet.address, address_from_keccak(hash), "lane {lane} i {i} which {which}");
+            let key = SecretKey::from(NonZeroScalar::new(k).expect("nonzero"));
+            assert_eq!(address(&key), address_from_keccak(hash), "lane {lane} i {i} which {which}");
             checked += 1;
             checked == 12288
         });
@@ -503,7 +486,7 @@ mod tests {
     /// geth and foundry parse the keystore `id` as a UUID.
     #[test]
     fn keystore_id_is_uuid_v4() {
-        let id = keystore_id(&mut rand::rng());
+        let id = keystore_id();
         let groups: Vec<&str> = id.split('-').collect();
         assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), [8, 4, 4, 4, 12], "{id}");
         assert!(id.bytes().all(|b| b == b'-' || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{id}");

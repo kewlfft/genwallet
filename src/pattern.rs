@@ -14,20 +14,20 @@ pub struct Pattern {
     case_up: u64,
 }
 
+pub fn hex(b: impl AsRef<[u8]>) -> String {
+    b.as_ref().iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// Bit i: EIP-55 writes digit i, if it is a letter, in upper case.
 fn eip55_upper(addr: &[u8; 20]) -> u64 {
-    let mut hex = [0u8; 40];
-    for (i, h) in hex.iter_mut().enumerate() {
-        *h = b"0123456789abcdef"[(addr[i / 2] >> (4 - i % 2 * 4) & 0xf) as usize];
-    }
-    let hash = Keccak256::digest(hex);
+    let hash = Keccak256::digest(hex(addr));
     (0..40).map(|i| ((hash[i / 2] >> (7 - i % 2 * 4) & 1) as u64) << i).sum()
 }
 
 /// `0x` and the address in EIP-55 mixed case.
 pub fn checksummed(addr: &[u8; 20]) -> String {
     let upper = eip55_upper(addr);
-    let hex: String = addr.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = hex(addr);
     let cased = hex.char_indices().map(|(i, c)| if upper >> i & 1 == 1 { c.to_ascii_uppercase() } else { c });
     "0x".chars().chain(cased).collect()
 }

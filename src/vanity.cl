@@ -6,7 +6,6 @@
 
 typedef struct { ulong n[4]; } fe;
 typedef struct { fe x, y; } point;
-typedef struct { ulong offset; uint which; } Hit;
 
 // p = 2^256 - 2^32 - 977, little-endian limbs.
 inline fe fe_p() {
@@ -224,34 +223,26 @@ inline void keccak256_pubkey_lanes(fe x, fe y, ulong *l1, ulong *l2, ulong *l3) 
     *l3=b3^((~b4)&b0);
 }
 
-inline void lanes_to_addr(uchar *addr20, ulong lane1, ulong lane2, ulong lane3) {
-    for (int b=0;b<4;b++) addr20[b]      = (uchar)(lane1 >> (8*(4+b)));
-    for (int b=0;b<8;b++) addr20[4+b]    = (uchar)(lane2 >> (8*b));
-    for (int b=0;b<8;b++) addr20[12+b]   = (uchar)(lane3 >> (8*b));
-}
-
-// Full Keccak of the 40-char lowercase-hex ASCII address (for EIP-55).
-inline void keccak256_hexaddr(uchar *hash32, const uchar *addr20) {
-    ulong st[25]; for (int i=0;i<25;i++) st[i]=0;
-    for (int i=0;i<40;i++) {
-        int b=i>>1;
-        uchar nib=(i&1)?(addr20[b]&0xF):(addr20[b]>>4);
-        uchar ch=nib<10?(uchar)('0'+nib):(uchar)('a'+nib-10);
-        st[i>>3] |= (ulong)ch << (8*(i&7));
-    }
-    st[5]  ^= 0x0000000000000001UL;
-    st[16] ^= 0x8000000000000000UL;
-    keccak_f1600(st, 24);
-    for (int k=0;k<32;k++) hash32[k]=(uchar)(st[k>>3] >> (8*(k&7)));
-}
-
 // ---------------- matching ----------------
 
-// Bit i of case_mask: address digit i is a letter whose case is given, upper if case_up has it.
-inline bool case_matches(const uchar *addr, ulong case_mask, ulong case_up) {
-    uchar h[32]; keccak256_hexaddr(h, addr);
+// Digit i of the address, which starts at byte 4 of Keccak output lanes 1..3.
+inline uint digit(const ulong *l, int i) {
+    int b=4 + i/2; return (uint)(l[b/8] >> (8*(b%8) + ((i&1) ? 0 : 4))) & 0xF;
+}
+
+// EIP-55: Keccak-256 of the 40 lowercase hex digits; digit i is upper case if digit i of the
+// hash is 8 or more. Bit i of case_mask: address digit i is a letter whose case is given,
+// upper if case_up has it.
+inline bool case_matches(const ulong *l, ulong case_mask, ulong case_up) {
+    ulong st[25]; for (int i=0;i<25;i++) st[i]=0;
+    for (int i=0;i<40;i++) {
+        uint d=digit(l, i);
+        st[i/8] |= (ulong)(d + (d<10 ? '0' : 'a'-10)) << (8*(i%8));
+    }
+    st[5]=1; st[16]=0x8000000000000000UL;
+    keccak_f1600(st, 24);
     ulong up=0;
-    for (int i=0;i<40;i++) up |= (ulong)((h[i>>1] >> ((i&1) ? 3 : 7)) & 1) << i;
+    for (int i=0;i<40;i++) up |= (st[i/16] >> (8*(i/2%8) + ((i&1) ? 3 : 7)) & 1) << i;
     return ((up ^ case_up) & case_mask) == 0;
 }
 
@@ -260,18 +251,17 @@ inline bool case_matches(const uchar *addr, ulong case_mask, ulong case_up) {
 typedef struct { ulong want[3], mask[3], case_mask, case_up; } Pattern;
 
 inline void hash_consider(fe x, fe y, const Pattern *p, ulong off, uint which,
-                          __global Hit *hits, volatile __global int *hit_count) {
+                          __global ulong *hits, volatile __global int *hit_count) {
     ulong l1, l2, l3;
     keccak256_pubkey_lanes(x, y, &l1, &l2, &l3);
     if ((((l1>>32) & p->mask[0]) ^ p->want[0]) | ((l2 & p->mask[1]) ^ p->want[1])
         | ((l3 & p->mask[2]) ^ p->want[2])) return;
     if (p->case_mask) {
-        uchar a[20];
-        lanes_to_addr(a, l1, l2, l3);
-        if (!case_matches(a, p->case_mask, p->case_up)) return;
+        ulong l[3]={l1, l2, l3};
+        if (!case_matches(l, p->case_mask, p->case_up)) return;
     }
     int idx=atomic_inc(hit_count);
-    if (idx<MAX_HITS) { hits[idx].offset=off; hits[idx].which=which; }
+    if (idx<MAX_HITS) hits[idx]=off*6 + which;
 }
 
 // GLV beta (cube root of 1 mod p): phi((x,y)) = (beta*x, y).
@@ -284,7 +274,7 @@ __kernel void vanity_kernel(
     __global const point *block_base,   // first batch centre of each group
     __global const point *table,
     __global const point *thread_off,   // per-local-id offset (entry 0 unused)
-    __global Hit *hits,
+    __global ulong *hits,               // offset * 6 + which
     volatile __global int *hit_count,
     volatile __global uint *progress,   // points walked so far
     Pattern pattern)

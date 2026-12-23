@@ -12,11 +12,12 @@ use std::time::Duration;
 use k256::{ProjectivePoint, Scalar};
 use opencl3::command_queue::CommandQueue;
 use opencl3::context::Context;
-use opencl3::device::{CL_DEVICE_TYPE_GPU, Device, get_all_devices};
+use opencl3::device::{CL_DEVICE_TYPE_GPU, get_all_devices};
+pub use opencl3::device::Device;
 use opencl3::kernel::{ExecuteKernel, Kernel};
 use opencl3::memory::{Buffer, CL_MEM_READ_WRITE};
 use opencl3::program::Program;
-use opencl3::types::{CL_BLOCKING, cl_device_id};
+use opencl3::types::CL_BLOCKING;
 
 use crate::ec_walk::{Affine, affine_run, times_g};
 use crate::glv::{PER_POINT, limbs};
@@ -43,15 +44,6 @@ pub struct Size {
 /// About 3.2e9 addresses: 11 s on a T1200 laptop GPU. Smaller launches keep it less busy.
 pub const SEARCH: Size = Size { groups: 2048, iters: 8, stop_on_hit: true };
 
-/// Candidate `which` (as in `glv::recover_scalar`) of the point `(base + offset)·G`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Hit {
-    pub offset: u64,
-    pub which: u32,
-    _pad: u32,
-}
-
 /// `point` in vanity.cl: x and y as little-endian limbs.
 type Point = [[u64; 4]; 2];
 
@@ -59,39 +51,30 @@ fn points(run: Vec<Affine>) -> Vec<Point> {
     run.iter().map(|p| [limbs(&p.x), limbs(&p.y)]).collect()
 }
 
-/// A device id that can move to its search thread.
-#[derive(Clone, Copy)]
-pub struct DeviceId(cl_device_id);
-// SAFETY: an OpenCL device id is a handle any thread may use.
-unsafe impl Send for DeviceId {}
-
 /// Every OpenCL GPU and its name; empty without an OpenCL driver.
-pub fn devices() -> Vec<(DeviceId, String)> {
+pub fn devices() -> Vec<(Device, String)> {
     let ids = get_all_devices(CL_DEVICE_TYPE_GPU).unwrap_or_default();
-    ids.into_iter().map(|id| (DeviceId(id), Device::new(id).name().unwrap_or_default())).collect()
+    ids.into_iter().map(Device::new).map(|d| (d, d.name().unwrap_or_default())).collect()
 }
 
 pub struct Gpu {
     size: Size,
+    context: Context,
     kernel: Kernel,
     queue: CommandQueue,
     /// Reads `progress` while the kernel runs on `queue`.
     side_queue: CommandQueue,
-    centers: Buffer<Point>,
     table: Buffer<Point>,
     item_offsets: Buffer<Point>,
-    hits: Buffer<Hit>,
-    hit_count: Buffer<u32>,
-    progress: Buffer<u32>,
 }
 
 // SAFETY of the `unsafe` blocks: buffers are created with the length they are read, written
 // and indexed with, transfers block, and the kernel arguments match `vanity_kernel`.
 impl Gpu {
-    pub fn new(DeviceId(device): DeviceId, size: Size) -> Result<Self> {
-        let context = Context::from_device(&Device::new(device))?;
+    pub fn new(device: Device, size: Size) -> Result<Self> {
+        let context = Context::from_device(&device)?;
         let program = build(&context, SOURCE, size)?;
-        let new_queue = || unsafe { CommandQueue::create_with_properties(&context, device, 0, 0) };
+        let new_queue = || unsafe { CommandQueue::create_with_properties(&context, device.id(), 0, 0) };
         let queue = new_queue()?;
         let item = times_g(size.iters * BATCH);
         // Entry 0 is unused: that item starts at its group's centre.
@@ -100,34 +83,32 @@ impl Gpu {
         Ok(Self {
             size,
             kernel: Kernel::create(&program, "vanity_kernel")?,
-            centers: buffer(&context, size.groups)?,
             table: filled(&context, &queue, &points(affine_run(times_g(1), times_g(1), BATCH)))?,
             item_offsets: filled(&context, &queue, &item_offsets)?,
-            hits: buffer(&context, MAX_HITS)?,
-            hit_count: buffer(&context, 1)?,
-            progress: buffer(&context, 1)?,
             side_queue: new_queue()?,
             queue,
+            context,
         })
     }
 
-    /// Runs one launch and returns its hits (the first `MAX_HITS`). `walked` gets the number
+    /// Runs one launch and returns its hits (the first `MAX_HITS`): candidate `which` (as in
+    /// `glv::recover_scalar`) of the point `(base + offset)·G` as `offset · 6 + which`. `walked` gets the number
     /// of addresses hashed since its last call.
-    pub fn launch(&mut self, pattern: &Pattern, base: &Scalar, mut walked: impl FnMut(u64)) -> Result<Vec<Hit>> {
+    pub fn launch(&self, pattern: &Pattern, base: &Scalar, mut walked: impl FnMut(u64)) -> Result<Vec<u64>> {
         let first = ProjectivePoint::GENERATOR * base + times_g(BATCH / 2);
         let group = times_g(GROUP * self.size.iters * BATCH);
         let centers = points(affine_run(first, group, self.size.groups));
-        write(&self.queue, &mut self.centers, &centers)?;
-        write(&self.queue, &mut self.hit_count, &[0])?;
-        write(&self.queue, &mut self.progress, &[0])?;
+        let centers = filled(&self.context, &self.queue, &centers)?;
+        let hits: Buffer<u64> = buffer(&self.context, MAX_HITS)?;
+        let (hit_count, progress) = (filled(&self.context, &self.queue, &[0u32])?, filled(&self.context, &self.queue, &[0u32])?);
         let event = unsafe {
             ExecuteKernel::new(&self.kernel)
-                .set_arg(&self.centers)
+                .set_arg(&centers)
                 .set_arg(&self.table)
                 .set_arg(&self.item_offsets)
-                .set_arg(&self.hits)
-                .set_arg(&self.hit_count)
-                .set_arg(&self.progress)
+                .set_arg(&hits)
+                .set_arg(&hit_count)
+                .set_arg(&progress)
                 .set_arg(&pattern.gpu_words())
                 .set_global_work_size(self.size.groups * GROUP)
                 .set_local_work_size(GROUP)
@@ -138,7 +119,7 @@ impl Gpu {
         loop {
             // CL_COMPLETE is 0 and errors are negative; `finish` below reports those.
             let running = event.command_execution_status()?.0 > 0;
-            let points = read(&self.side_queue, &self.progress, 1)?[0];
+            let points = read(&self.side_queue, &progress, 1)?[0];
             walked((points - seen) as u64 * PER_POINT as u64);
             seen = points;
             if !running {
@@ -147,8 +128,8 @@ impl Gpu {
             sleep(Duration::from_millis(20));
         }
         event.wait()?;
-        let count = read(&self.queue, &self.hit_count, 1)?[0] as usize;
-        read(&self.queue, &self.hits, count.min(MAX_HITS))
+        let count = read(&self.queue, &hit_count, 1)?[0] as usize;
+        read(&self.queue, &hits, count.min(MAX_HITS))
     }
 }
 
@@ -166,13 +147,8 @@ fn buffer<T>(context: &Context, len: usize) -> Result<Buffer<T>> {
 
 fn filled<T>(context: &Context, queue: &CommandQueue, data: &[T]) -> Result<Buffer<T>> {
     let mut buffer = buffer(context, data.len())?;
-    write(queue, &mut buffer, data)?;
+    unsafe { queue.enqueue_write_buffer(&mut buffer, CL_BLOCKING, 0, data, &[])? };
     Ok(buffer)
-}
-
-fn write<T>(queue: &CommandQueue, buffer: &mut Buffer<T>, data: &[T]) -> Result<()> {
-    unsafe { queue.enqueue_write_buffer(buffer, CL_BLOCKING, 0, data, &[])? };
-    Ok(())
 }
 
 fn read<T: Copy + Default>(queue: &CommandQueue, buffer: &Buffer<T>, len: usize) -> Result<Vec<T>> {
@@ -194,7 +170,7 @@ mod tests {
     const SMALL: Size = Size { groups: 2, iters: 2, stop_on_hit: false };
 
     /// The first GPU; the tests pass without one.
-    fn gpu() -> Option<DeviceId> {
+    fn gpu() -> Option<Device> {
         let Some((device, name)) = devices().into_iter().next() else {
             eprintln!("no GPU: skipped");
             return None;
@@ -208,14 +184,14 @@ mod tests {
     #[test]
     fn launch_finds_what_the_cpu_walk_finds() {
         let Some(device) = gpu() else { return };
-        let mut gpu = Gpu::new(device, SMALL).unwrap();
+        let gpu = Gpu::new(device, SMALL).unwrap();
         let base = Scalar::from(0x1111_2222_3333_4444u64) * Scalar::from(0x5555_6666_7777_8888u64);
         let mut walk = ScalarWalk::new(&[ProjectivePoint::GENERATOR * base]);
         let total = SMALL.groups * GROUP * SMALL.iters * BATCH;
         let mut addrs = Vec::with_capacity(total * PER_POINT);
         for offset in (0..total).step_by(crate::ec_walk::BATCH) {
             walk.next_hashes(|_, i, which, hash| {
-                addrs.push((Hit { offset: (offset + i) as u64, which: which as u32, _pad: 0 }, address_from_keccak(hash)));
+                addrs.push((((offset + i) * 6) as u64 + which as u64, address_from_keccak(hash)));
                 false
             });
         }
@@ -226,11 +202,10 @@ mod tests {
             ("Da", "e", true), (&whole[2..], "", true), (&whole[2..12], &whole[12..], true),
         ] {
             let pattern = Pattern::new(start, end, case).unwrap();
-            let mut want: Vec<Hit> = addrs.iter().filter(|(_, a)| pattern.matches(a)).map(|(h, _)| *h).collect();
+            let mut want: Vec<u64> = addrs.iter().filter(|(_, a)| pattern.matches(a)).map(|(h, _)| *h).collect();
             let mut walked = 0;
             let mut got = gpu.launch(&pattern, &base, |n| walked += n).unwrap();
             want.sort();
-            got.iter_mut().for_each(|h| h._pad = 0);
             got.sort();
             assert!(!want.is_empty() && want.len() < MAX_HITS, "{} hits", want.len());
             assert_eq!(got, want, "{start}…{end} case {case}");
@@ -247,9 +222,9 @@ mod tests {
                 out[4*i] = fe_mul(a[i], b[i]); out[4*i+1] = fe_add(a[i], b[i]);
                 out[4*i+2] = fe_sub(a[i], b[i]); out[4*i+3] = fe_inv(a[i]);
             }";
-        let Some(DeviceId(device)) = gpu() else { return };
-        let context = Context::from_device(&Device::new(device)).unwrap();
-        let queue = unsafe { CommandQueue::create_with_properties(&context, device, 0, 0).unwrap() };
+        let Some(device) = gpu() else { return };
+        let context = Context::from_device(&device).unwrap();
+        let queue = unsafe { CommandQueue::create_with_properties(&context, device.id(), 0, 0).unwrap() };
         let mut values: Vec<[u64; 4]> = Vec::new();
         for d in 1..8 {
             values.push([P[0] - d, P[1], P[2], P[3]]);

@@ -40,15 +40,13 @@ const LAMBDA_BYTES: [u8; 32] = [
     0x12, 0x2e, 0x22, 0xea, 0x20, 0x81, 0x66, 0x78, 0xdf, 0x02, 0x96, 0x7c, 0x1b, 0x23, 0xbd, 0x72,
 ];
 
-static LAMBDA: LazyLock<Scalar> =
-    LazyLock::new(|| Scalar::from_repr(LAMBDA_BYTES.into()).expect("GLV lambda is a valid scalar"));
-
 /// Private key of candidate `which` of the point `(base + offset)·G`: `±λ^power·(base + offset)`.
 /// `which`: bit 0 = negate, bits 1.. = endomorphism power (0/1/2).
 pub fn recover_scalar(base: &Scalar, offset: u64, which: u8) -> Scalar {
+    let lambda = Scalar::from_repr(LAMBDA_BYTES.into()).expect("GLV lambda is a valid scalar");
     let mut k = *base + Scalar::from(offset);
     for _ in 0..which >> 1 {
-        k *= *LAMBDA;
+        k *= lambda;
     }
     if which & 1 != 0 { -k } else { k }
 }

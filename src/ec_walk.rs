@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::hazmat::FieldArithmetic;
-use k256::elliptic_curve::point::{AffineCoordinates, BatchNormalize};
+use k256::elliptic_curve::point::AffineCoordinates;
 use k256::{AffinePoint, ProjectivePoint, Secp256k1};
 
 pub type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
@@ -52,9 +52,7 @@ impl Affine {
 
 /// `start + i·step` for `i in 0..n`; none may be the identity.
 pub(crate) fn affine_run(start: ProjectivePoint, step: ProjectivePoint, n: usize) -> Vec<Affine> {
-    let step = step.to_affine();
-    let points: Vec<_> = std::iter::successors(Some(start), |p| Some(*p + step)).take(n).collect();
-    <ProjectivePoint as BatchNormalize<_>>::batch_normalize_vartime(points.as_slice()).iter().map(Affine::from_point).collect()
+    std::iter::successors(Some(start), |p| Some(*p + step)).take(n).map(|p| Affine::from_point(&p.to_affine())).collect()
 }
 
 /// `k·G`.

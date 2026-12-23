@@ -31,14 +31,10 @@ name = "hotpath"
 harness = false
 
 [profile.release]
-opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-overflow-checks = false
-debug = false
-incremental = false
 
 # The tests are slow on unoptimized crypto. Debug assertions stay on, also in k256.
 [profile.dev]

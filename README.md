@@ -29,6 +29,8 @@ Add `--case-sensitive` (`-c`) to match upper and lower case as well, as addresse
 ## Security
 
 - Generated wallets are encrypted with passwords
+- Keystores are readable by their owner only (mode 0600)
+- Wallets from one run (`--wallets` above 1) share the password and scrypt salt, so anyone who sees two of their keystores can tell they belong together. Use separate runs for wallets that must not be linked
 - Private keys are redacted by default
 - Use `--show-key` to print the full private key (default is redacted)
 - Private keys never reach the GPU: it only gets public points, and every key is checked on the CPU
