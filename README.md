@@ -16,7 +16,7 @@ To search on OpenCL GPUs (NVIDIA, AMD, Intel) as well as the CPU, add the `gpu` 
 cargo build --release --features gpu
 ```
 
-The driver compiles the GPU kernel on first use, which can take about 10 seconds; the CPU searches meanwhile. A laptop with an i7-11800H and an NVIDIA T1200 does about 145M addresses/s on the CPU and 420M/s on both.
+The driver compiles the GPU kernel on first use, which can take 10 to 40 seconds; the CPU searches meanwhile. Let that first run finish compiling, or the next one starts over. A laptop with an i7-11800H and an NVIDIA T1200 does about 145M addresses/s on the CPU and 420M/s on both.
 
 ## Usage
 

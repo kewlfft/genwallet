@@ -207,6 +207,8 @@ struct Search {
     /// Woken by [`Search::report`].
     main: Thread,
     attempts: AtomicU64,
+    /// GPUs whose driver is still compiling the kernel.
+    compiling: AtomicUsize,
     /// Result slots claimed, then wallets reported and wallets saved.
     claimed: AtomicUsize,
     reported: AtomicUsize,
@@ -242,7 +244,10 @@ impl Search {
     /// Searches on a GPU until enough wallets are found, one random key per launch.
     #[cfg(feature = "gpu")]
     fn gpu(&self, device: gpu::DeviceId) -> gpu::Result<()> {
-        let mut gpu = gpu::Gpu::new(device, gpu::SEARCH)?;
+        self.compiling.fetch_add(1, Ordering::Relaxed);
+        let gpu = gpu::Gpu::new(device, gpu::SEARCH);
+        self.compiling.fetch_sub(1, Ordering::Relaxed);
+        let mut gpu = gpu?;
         while !self.done() {
             let base = random_scalar();
             let hits = gpu.launch(&self.pattern, &base, |addrs| {
@@ -298,21 +303,25 @@ impl Search {
 
     /// Shows progress until every wanted wallet is reported.
     fn monitor(&self) {
-        let start = Instant::now();
-        loop {
-            let found = self.reported.load(Ordering::Acquire);
-            if found >= self.count {
-                break;
-            }
+        let (mut last, mut seen, mut rate) = (Instant::now(), 0.0, 0.0);
+        while self.reported.load(Ordering::Acquire) < self.count {
+            thread::park_timeout(Duration::from_secs(1));
+            let dt = last.elapsed().as_secs_f64();
+            last = Instant::now();
             let attempts = self.attempts.load(Ordering::Relaxed) as f64;
-            let rate = attempts / start.elapsed().as_secs_f64();
+            // The current speed, smoothed over about 3 seconds.
+            let weight = if rate == 0.0 { 1.0 } else { 1.0 - (-dt / 3.0).exp() };
+            rate += ((attempts - seen) / dt - rate) * weight;
+            seen = attempts;
+            let found = self.reported.load(Ordering::Acquire);
             // Expected time left; past attempts do not count towards the next match.
             let eta = self.pattern.difficulty() * (self.count - found) as f64 / rate;
+            let compiling = self.compiling.load(Ordering::Relaxed) > 0;
             self.pb.set_message(format!(
-                "Attempts: {} | Found: {found}/{} | {}/s | ETA: {}",
-                format_metric(attempts), self.count, format_metric(rate), format_eta(eta)
+                "Attempts: {} | Found: {found}/{} | {}/s | ETA: {}{}",
+                format_metric(attempts), self.count, format_metric(rate), format_eta(eta),
+                if compiling { " | GPU code compiling (first run only)" } else { "" }
             ));
-            thread::park_timeout(Duration::from_secs(1));
         }
         self.pb.finish_and_clear();
     }
@@ -393,6 +402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pb,
         main: thread::current(),
         attempts: AtomicU64::new(0),
+        compiling: AtomicUsize::new(0),
         claimed: AtomicUsize::new(0),
         reported: AtomicUsize::new(0),
         saved: AtomicUsize::new(0),
