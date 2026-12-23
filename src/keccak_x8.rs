@@ -16,15 +16,20 @@ const RC: [u64; 24] = [
     0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 ];
 
+/// Digest words 1..4 (little-endian u64s) to look for: wanted bits, then the mask of the bits
+/// that count (wanted bits lie inside it).
+pub type Filter = [[u64; 3]; 2];
+
 /// Keccak-256 of 8 messages of 64 bytes each. `lanes[j][m]` is the little-endian u64 at
-/// bytes `8j..8j+8` of message `m`; digest `m` goes to `out[m]`. Uses the fastest backend
+/// bytes `8j..8j+8` of message `m`. Bit m of the result: digest `m` passes `filter`; if any does,
+/// all digests are written to `out`. Uses the fastest backend
 /// the build target has (`target-cpu=native`): AVX-512F, else AVX2.
 #[inline]
-pub fn keccak256_x8(lanes: &[[u64; 8]; 8], out: &mut [[u8; 32]; 8]) {
+pub fn keccak256_x8(lanes: &[[u64; 8]; 8], filter: &Filter, out: &mut [[u8; 32]; 8]) -> u8 {
     #[cfg(target_feature = "avx512f")]
-    keccak256_x8_avx512(lanes, out);
+    return keccak256_x8_avx512(lanes, filter, out);
     #[cfg(not(target_feature = "avx512f"))]
-    keccak256_x8_avx2(lanes, out);
+    keccak256_x8_avx2(lanes, filter, out)
 }
 
 /// Keccak-f[1600] on a state whose first 8 lanes are `$ld(j)` and the rest the 64-byte
@@ -46,7 +51,7 @@ macro_rules! keccak_f {
         macro_rules! chi5 { ($b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr) => {
             ($chi!($b0, $b1, $b2), $chi!($b1, $b2, $b3), $chi!($b2, $b3, $b4), $chi!($b3, $b4, $b0), $chi!($b4, $b0, $b1))
         } }
-        for &rc in &RC[..23] {
+        macro_rules! round { ($rc:expr) => {{
             let c0 = $x3!($x3!(a00, a05, a10), a15, a20);
             let c1 = $x3!($x3!(a01, a06, a11), a16, a21);
             let c2 = $x3!($x3!(a02, a07, a12), a17, a22);
@@ -96,7 +101,12 @@ macro_rules! keccak_f {
             let (e20, e21, e22, e23, e24) = chi5!(b20, b21, b22, b23, b24);
             (a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24) =
                 (e00, e01, e02, e03, e04, e05, e06, e07, e08, e09, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21, e22, e23, e24);
-            a00 = $x3!(a00, $splat!(rc), z);
+            a00 = $x3!(a00, $splat!($rc), z);
+        }} }
+        // Apart, so that the compiler drops the work on the 15 lanes that are still zero.
+        round!(RC[0]);
+        for &rc in &RC[1..23] {
+            round!(rc);
         }
         // Last round: only output lanes 0..4 (plane y = 0) are needed.
         let c0 = $x3!($x3!(a00, a05, a10), a15, a20);
@@ -116,7 +126,7 @@ macro_rules! keccak_f {
 
 /// [`keccak256_x8`] on AVX-512F, 8 messages per zmm.
 #[cfg(target_feature = "avx512f")]
-fn keccak256_x8_avx512(lanes: &[[u64; 8]; 8], out: &mut [[u8; 32]; 8]) {
+fn keccak256_x8_avx512(lanes: &[[u64; 8]; 8], filter: &Filter, out: &mut [[u8; 32]; 8]) -> u8 {
     // SAFETY: the build target has AVX-512F; loads and stores go through 8-u64 arrays.
     unsafe {
         macro_rules! splat { ($v:expr) => { _mm512_set1_epi64($v as i64) } }
@@ -126,6 +136,14 @@ fn keccak256_x8_avx512(lanes: &[[u64; 8]; 8], out: &mut [[u8; 32]; 8]) {
         // One ternlog: A[x] ^ C[x-1] ^ rol(C[x+1], 1).
         macro_rules! td { ($a:expr, $cp:expr, $rn:expr, $d:expr) => { x3!($a, $cp, $rn) } }
         let o = keccak_f!(|j: usize| _mm512_loadu_si512(lanes[j].as_ptr() as *const _), splat, x3, chi, rol, td);
+        // (digest & mask) ^ want, all words ORed: zero where the digest passes.
+        let [want, mask] = filter;
+        let miss = |k: usize| _mm512_ternarylogic_epi64::<0x6A>(o[k + 1], splat!(mask[k]), splat!(want[k]));
+        let miss = _mm512_ternarylogic_epi64::<0xFE>(miss(0), miss(1), miss(2));
+        let hits = _mm512_testn_epi64_mask(miss, miss);
+        if hits == 0 {
+            return 0;
+        }
         let mut tmp = [[0u64; 8]; 4];
         for j in 0..4 {
             _mm512_storeu_si512(tmp[j].as_mut_ptr() as *mut _, o[j]);
@@ -135,6 +153,7 @@ fn keccak256_x8_avx512(lanes: &[[u64; 8]; 8], out: &mut [[u8; 32]; 8]) {
                 out[m][8 * j..8 * j + 8].copy_from_slice(&tmp[j][m].to_le_bytes());
             }
         }
+        hits
     }
 }
 
@@ -144,15 +163,13 @@ const ROT56: [u8; 32] = [1, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15, 8, 1
 
 /// [`keccak256_x8`] on AVX2: two passes of 4 messages per ymm.
 #[cfg_attr(target_feature = "avx512f", allow(dead_code))] // tests and the bench
-pub fn keccak256_x8_avx2(lanes: &[[u64; 8]; 8], out: &mut [[u8; 32]; 8]) {
-    for first in [0, 4] {
-        x4_avx2(lanes, first, out);
-    }
+pub fn keccak256_x8_avx2(lanes: &[[u64; 8]; 8], filter: &Filter, out: &mut [[u8; 32]; 8]) -> u8 {
+    x4_avx2(lanes, 0, filter, out) | x4_avx2(lanes, 4, filter, out) << 4
 }
 
 /// Hashes messages `first..first + 4` into `out[first..first + 4]`.
 #[inline(always)]
-fn x4_avx2(lanes: &[[u64; 8]; 8], first: usize, out: &mut [[u8; 32]; 8]) {
+fn x4_avx2(lanes: &[[u64; 8]; 8], first: usize, filter: &Filter, out: &mut [[u8; 32]; 8]) -> u8 {
     // SAFETY: the build target has AVX2; loads and stores go through 4-u64 slices.
     unsafe {
         let r8 = _mm256_loadu_si256(ROT8.as_ptr() as *const _);
@@ -168,6 +185,14 @@ fn x4_avx2(lanes: &[[u64; 8]; 8], first: usize, out: &mut [[u8; 32]; 8]) {
         // D[x] once per column, then one XOR per lane.
         macro_rules! td { ($a:expr, $cp:expr, $rn:expr, $d:expr) => { _mm256_xor_si256($a, $d) } }
         let o = keccak_f!(|j: usize| _mm256_loadu_si256(lanes[j][first..].as_ptr() as *const _), splat, x3, chi, rol, td);
+        // As in keccak256_x8_avx512.
+        let [want, mask] = filter;
+        let miss = |k: usize| _mm256_xor_si256(_mm256_and_si256(o[k + 1], splat!(mask[k])), splat!(want[k]));
+        let miss = _mm256_or_si256(_mm256_or_si256(miss(0), miss(1)), miss(2));
+        let hits = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(miss, _mm256_setzero_si256()))) as u8;
+        if hits == 0 {
+            return 0;
+        }
         let mut tmp = [[0u64; 4]; 4];
         for j in 0..4 {
             _mm256_storeu_si256(tmp[j].as_mut_ptr() as *mut _, o[j]);
@@ -177,6 +202,7 @@ fn x4_avx2(lanes: &[[u64; 8]; 8], first: usize, out: &mut [[u8; 32]; 8]) {
                 out[first + m][8 * j..8 * j + 8].copy_from_slice(&tmp[j][m].to_le_bytes());
             }
         }
+        hits
     }
 }
 
@@ -204,14 +230,23 @@ mod tests {
                 }
             }
             let lanes = lanes_from_msgs(&msgs);
-            let backends: [(&str, fn(&[[u64; 8]; 8], &mut [[u8; 32]; 8])); 2] =
+            let backends: [(&str, fn(&[[u64; 8]; 8], &Filter, &mut [[u8; 32]; 8]) -> u8); 2] =
                 [("build", keccak256_x8), ("avx2", keccak256_x8_avx2)];
             for (name, hash) in backends {
                 let mut out = [[0u8; 32]; 8];
-                hash(&lanes, &mut out);
+                assert_eq!(hash(&lanes, &[[0; 3]; 2], &mut out), 0xff);
                 for (m, o) in msgs.iter().zip(&out) {
                     let want: [u8; 32] = Keccak256::digest(m).into();
                     assert_eq!(*o, want, "round {round} {name}");
+                }
+                // Only digest m passes a filter for one of its words; a filter no digest has misses.
+                for (m, k) in (0..8).flat_map(|m| (0..3).map(move |k| (m, k))) {
+                    let word = u64::from_le_bytes(out[m][8 * k + 8..8 * k + 16].try_into().unwrap());
+                    let mut filter = [[0; 3]; 2];
+                    (filter[0][k], filter[1][k]) = (word, u64::MAX);
+                    assert_eq!(hash(&lanes, &filter, &mut [[0; 32]; 8]), 1 << m, "round {round} {name} word {k}");
+                    filter[0][k] ^= 1;
+                    assert_eq!(hash(&lanes, &filter, &mut [[0; 32]; 8]), 0, "round {round} {name} word {k}");
                 }
             }
         }

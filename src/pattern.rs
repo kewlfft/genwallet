@@ -60,6 +60,12 @@ impl Pattern {
         2f64.powi((self.mask.0.count_ones() + self.mask.1.count_ones() + self.case_mask.count_ones()) as i32)
     }
 
+    /// The pattern without its letter case, as digest words 1..4: address byte 0 is byte 12
+    /// of the digest.
+    pub fn filter(&self) -> [[u64; 3]; 2] {
+        [self.want, self.mask].map(|(head, tail)| [(head as u64) << 32, tail as u64, (tail >> 64) as u64])
+    }
+
     /// `Pattern` in vanity.cl.
     #[cfg(feature = "gpu")]
     pub fn gpu_words(&self) -> [u64; 8] {

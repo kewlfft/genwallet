@@ -20,7 +20,7 @@ use k256::ProjectivePoint;
 
 use crate::ec_walk::{Affine, FieldElement, HALF, TABLE, times_g};
 use crate::glv::{self, GlvWalk, from_limbs, limbs};
-use crate::keccak_x8::keccak256_x8;
+use crate::keccak_x8::{Filter, keccak256_x8};
 
 /// Walks per thread (AVX-512 lanes).
 const LANES: usize = 8;
@@ -299,47 +299,40 @@ fn add_pt(ax: &Fe, ay: &Fe, bx: &Fe, by: &Fe, inv: &Fe) -> (Fe, Fe) {
 pub struct Walker8 {
     walk: Walk,
     beta: Fe,
-    hashes: [[[u8; 32]; LANES]; glv::PER_POINT],
+    hashes: [[u8; 32]; LANES],
 }
 
 impl GlvWalk for Walker8 {
     const LANES: usize = LANES;
 
     fn new(starts: &[ProjectivePoint]) -> Self {
-        Self { walk: Walk::new(starts.try_into().expect("8 starts")), beta: Fe::splat(&glv::BETA), hashes: [[[0; 32]; LANES]; glv::PER_POINT] }
+        Self { walk: Walk::new(starts.try_into().expect("8 starts")), beta: Fe::splat(&glv::BETA), hashes: [[0; 32]; LANES] }
     }
 
     #[inline(always)]
-    fn next_hashes(&mut self, mut f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool {
+    fn next_hashes(&mut self, filter: &Filter, mut f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool {
         let (beta, hashes) = (&self.beta, &mut self.hashes);
         let mut stop = false;
         self.walk.next_batch(|i, x, y| {
-            if stop {
-                return;
-            }
-            glv_hashes(x, y, beta, hashes);
-            for (which, lane_hashes) in hashes.iter().enumerate() {
-                for (lane, hash) in lane_hashes.iter().enumerate() {
-                    if f(lane, i, which as u8, hash) {
-                        stop = true;
-                        return;
-                    }
-                }
-            }
+            stop = stop || glv_hashes(x, y, beta, filter, hashes, |lane, which, hash| f(lane, i, which, hash));
         });
         stop
     }
 }
 
-/// Keccak-256 of the 6 GLV candidates of a walked point in all lanes: `out[which][lane]`.
+/// Hashes the 6 GLV candidates of a walked point in all lanes, calling `f(lane, which, digest)`
+/// for those that pass `filter`. Returns true, ending early, once `f` does.
 #[inline(always)]
-fn glv_hashes(x: &Fe, y: &Fe, beta: &Fe, out: &mut [[[u8; 32]; LANES]; glv::PER_POINT]) {
+fn glv_hashes(
+    x: &Fe, y: &Fe, beta: &Fe, filter: &Filter, hashes: &mut [[u8; 32]; LANES],
+    mut f: impl FnMut(usize, u8, &[u8; 32]) -> bool,
+) -> bool {
     let bx = mul(x, beta);
     // β²x = −x − βx (1 + β + β² = 0).
     let xs = [keccak_lanes(&canon(x)), keccak_lanes(&canon(&bx)), keccak_lanes(&canon(&neg(&addf(x, &bx))))];
     let ys = [keccak_lanes(&canon(y)), keccak_lanes(&canon(&neg(y)))];
     let mut lanes = [[0u64; LANES]; 8];
-    for (which, o) in out.iter_mut().enumerate() {
+    for which in 0..glv::PER_POINT {
         let (xl, yl) = (&xs[which >> 1], &ys[which & 1]);
         for k in 0..4 {
             unsafe {
@@ -347,8 +340,16 @@ fn glv_hashes(x: &Fe, y: &Fe, beta: &Fe, out: &mut [[[u8; 32]; LANES]; glv::PER_
                 _mm512_storeu_si512(lanes[4 + k].as_mut_ptr() as *mut _, yl[k]);
             }
         }
-        keccak256_x8(&lanes, o);
+        let mut hits = keccak256_x8(&lanes, filter, hashes);
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            if f(lane, which as u8, &hashes[lane]) {
+                return true;
+            }
+        }
     }
+    false
 }
 
 #[cfg(test)]

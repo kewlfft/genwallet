@@ -197,13 +197,14 @@ impl Search {
     /// Walks from random keys until enough wallets are found. Every match starts over from
     /// new keys: wallets from one walk would have related private keys.
     fn walk<W: GlvWalk>(&self) {
+        let filter = self.pattern.filter();
         while !self.done() {
             let bases: Vec<Scalar> = (0..W::LANES).map(|_| random_scalar()).collect();
             let mut walk = W::new(&bases.iter().map(|k| ProjectivePoint::GENERATOR * k).collect::<Vec<_>>());
             let mut offset = 0;
             let mut matched = false;
             while !matched && !self.done() {
-                matched = walk.next_hashes(|lane, i, which, hash| {
+                matched = walk.next_hashes(&filter, |lane, i, which, hash| {
                     self.pattern.matches(&address_from_keccak(hash)) && {
                         self.on_match(&bases[lane], offset + i as u64, which);
                         true
@@ -433,8 +434,8 @@ mod tests {
             (0..W::LANES as u64).map(|l| Scalar::from(0x1111_2222_3333_4444u64) * Scalar::from(l + 7)).collect();
         let mut walk = W::new(&bases.iter().map(|k| ProjectivePoint::GENERATOR * k).collect::<Vec<_>>());
         let mut checked = 0;
-        assert!(!walk.next_hashes(|_, _, _, _| false));
-        walk.next_hashes(|lane, i, which, hash| {
+        assert!(!walk.next_hashes(&[[0; 3]; 2], |_, _, _, _| false));
+        walk.next_hashes(&[[0; 3]; 2], |lane, i, which, hash| {
             let k = glv::recover_scalar(&bases[lane], (ec_walk::BATCH + i) as u64, which);
             let key = SecretKey::from(NonZeroScalar::new(k).expect("nonzero"));
             assert_eq!(address(&key), address_from_keccak(hash), "lane {lane} i {i} which {which}");

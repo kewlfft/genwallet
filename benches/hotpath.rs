@@ -47,8 +47,9 @@ fn walk<W: GlvWalk>() -> W {
 fn run<W: GlvWalk>(mut walk: W) -> f64 {
     let bases = bases::<W>();
     let pattern = pattern::Pattern::new("dead", "", false).unwrap();
+    let filter = pattern.filter();
     measure(|| {
-        walk.next_hashes(|lane, i, which, hash| {
+        walk.next_hashes(&filter, |lane, i, which, hash| {
             if pattern.matches(hash[12..].try_into().unwrap()) {
                 black_box(glv::recover_scalar(&bases[lane], i as u64, which));
             }

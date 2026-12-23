@@ -190,7 +190,7 @@ mod tests {
         let total = SMALL.groups * GROUP * SMALL.iters * BATCH;
         let mut addrs = Vec::with_capacity(total * PER_POINT);
         for offset in (0..total).step_by(crate::ec_walk::BATCH) {
-            walk.next_hashes(|_, i, which, hash| {
+            walk.next_hashes(&[[0; 3]; 2], |_, i, which, hash| {
                 addrs.push((((offset + i) * 6) as u64 + which as u64, address_from_keccak(hash)));
                 false
             });

@@ -13,7 +13,7 @@ use k256::{FieldBytes, ProjectivePoint, Scalar};
 use k256::elliptic_curve::ff::PrimeField;
 
 use crate::ec_walk::{Affine, BATCH, FieldElement, Walker};
-use crate::keccak_x8::keccak256_x8;
+use crate::keccak_x8::{Filter, keccak256_x8};
 
 /// Candidates per walked point.
 pub const PER_POINT: usize = 6;
@@ -57,9 +57,10 @@ pub trait GlvWalk {
     fn new(starts: &[ProjectivePoint]) -> Self;
 
     /// Hashes the next batch: calls `f(lane, i, which, digest)` for every candidate of
-    /// `start + (k·BATCH + i)·G` on the k-th call, `which` as in [`recover_scalar`].
+    /// `start + (k·BATCH + i)·G` on the k-th call that passes `filter`, `which` as in
+    /// [`recover_scalar`].
     /// Returns true, ending the batch early, once `f` does.
-    fn next_hashes(&mut self, f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool;
+    fn next_hashes(&mut self, filter: &Filter, f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool;
 }
 
 /// One walk on `ec_walk`, 4 points per 3 Keccak calls.
@@ -68,7 +69,7 @@ pub struct ScalarWalk {
     points: Box<[Affine; BATCH]>,
     beta: FieldElement,
     /// 8-way Keccak backend (the bench compares them).
-    pub hash: fn(&Lanes, &mut [[u8; 32]; 8]),
+    pub hash: fn(&Lanes, &Filter, &mut [[u8; 32]; 8]) -> u8,
 }
 
 impl GlvWalk for ScalarWalk {
@@ -79,7 +80,7 @@ impl GlvWalk for ScalarWalk {
     }
 
     #[inline(always)]
-    fn next_hashes(&mut self, mut f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool {
+    fn next_hashes(&mut self, filter: &Filter, mut f: impl FnMut(usize, usize, u8, &[u8; 32]) -> bool) -> bool {
         const { assert!(BATCH % POINTS_PER_FILL == 0) };
         let mut lanes = [[[0; 8]; 8]; BATCHES_PER_FILL];
         let mut hashes = [[0; 32]; 8];
@@ -87,10 +88,12 @@ impl GlvWalk for ScalarWalk {
         for (group, points) in self.points.chunks_exact(POINTS_PER_FILL).enumerate() {
             fill_lanes(points, &self.beta, &mut lanes);
             for (batch, batch_lanes) in lanes.iter().enumerate() {
-                (self.hash)(batch_lanes, &mut hashes);
-                for (m, hash) in hashes.iter().enumerate() {
+                let mut hits = (self.hash)(batch_lanes, filter, &mut hashes);
+                while hits != 0 {
+                    let m = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
                     let c = batch * 8 + m;
-                    if f(0, group * POINTS_PER_FILL + c / PER_POINT, (c % PER_POINT) as u8, hash) {
+                    if f(0, group * POINTS_PER_FILL + c / PER_POINT, (c % PER_POINT) as u8, &hashes[m]) {
                         return true;
                     }
                 }
