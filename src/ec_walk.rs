@@ -137,10 +137,7 @@ impl Walker {
     }
 
     pub fn new_batch_buffer() -> Box<[Affine; BATCH]> {
-        vec![Affine::ZERO; BATCH]
-            .into_boxed_slice()
-            .try_into()
-            .expect("BATCH elements")
+        Box::new([Affine::ZERO; BATCH])
     }
 }
 

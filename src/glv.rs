@@ -24,15 +24,9 @@ const BATCHES_PER_FILL: usize = POINTS_PER_FILL * PER_POINT / 8;
 /// Keccak input for 8 messages: `[lane][message]`, lane j = little-endian u64 at bytes 8j.
 type Lanes = [[u64; 8]; 8];
 
-/// Big-endian β bytes (cube root of unity in F_p).
-const BETA_BYTES: [u8; 32] = [
-    0x7a, 0xe9, 0x6a, 0x2b, 0x65, 0x7c, 0x07, 0x10, 0x6e, 0x64, 0x47, 0x9e, 0xac, 0x34, 0x34, 0xe9,
-    0x9c, 0xf0, 0x49, 0x75, 0x12, 0xf5, 0x89, 0x95, 0xc1, 0x39, 0x6c, 0x28, 0x71, 0x95, 0x01, 0xee,
-];
-
-pub static BETA: LazyLock<FieldElement> = LazyLock::new(|| {
-    FieldElement::from_repr(BETA_BYTES.into()).expect("GLV beta is a valid field element")
-});
+/// β, the cube root of unity in F_p.
+pub static BETA: LazyLock<FieldElement> =
+    LazyLock::new(|| from_limbs(&[0xc1396c28719501ee, 0x9cf0497512f58995, 0x6e64479eac3434e9, 0x7ae96a2b657c0710]));
 
 /// Big-endian λ bytes (cube root of unity in the scalar field): φ(P) = λ·P.
 const LAMBDA_BYTES: [u8; 32] = [
@@ -40,13 +34,15 @@ const LAMBDA_BYTES: [u8; 32] = [
     0x12, 0x2e, 0x22, 0xea, 0x20, 0x81, 0x66, 0x78, 0xdf, 0x02, 0x96, 0x7c, 0x1b, 0x23, 0xbd, 0x72,
 ];
 
+static LAMBDA: LazyLock<Scalar> =
+    LazyLock::new(|| Scalar::from_repr(LAMBDA_BYTES.into()).expect("GLV lambda is a valid scalar"));
+
 /// Private key of candidate `which` of the point `(base + offset)·G`: `±λ^power·(base + offset)`.
 /// `which`: bit 0 = negate, bits 1.. = endomorphism power (0/1/2).
 pub fn recover_scalar(base: &Scalar, offset: u64, which: u8) -> Scalar {
-    let lambda = Scalar::from_repr(LAMBDA_BYTES.into()).expect("GLV lambda is a valid scalar");
     let mut k = *base + Scalar::from(offset);
     for _ in 0..which >> 1 {
-        k *= lambda;
+        k *= *LAMBDA;
     }
     if which & 1 != 0 { -k } else { k }
 }
@@ -117,7 +113,6 @@ pub(crate) fn limbs(fe: &FieldElement) -> [u64; 4] {
 }
 
 /// Inverse of [`limbs`]; `w` must be < p.
-#[cfg(any(ifma, test))]
 pub(crate) fn from_limbs(w: &[u64; 4]) -> FieldElement {
     let mut b = [0u8; 32];
     for k in 0..4 {

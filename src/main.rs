@@ -173,12 +173,8 @@ fn keystore_id() -> String {
     format!("{}-{}-4{}-{variant}{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..])
 }
 
-/// A found wallet, saved or not.
-struct Found {
-    address: String,
-    key: String,
-    saved: std::io::Result<PathBuf>,
-}
+/// A found key and where it was saved.
+type Found = (SecretKey, std::io::Result<PathBuf>);
 
 /// Everything the search threads share.
 struct Search {
@@ -263,7 +259,7 @@ impl Search {
             self.done.store(i == count, Ordering::Relaxed);
             let derived_key = derived_key.get_or_insert_with(|| derive_key(password, &salt));
             let saved = save_encrypted_wallet(&key, &salt, derived_key, output_dir);
-            let _ = results.send(Found { address: checksummed(&address(&key)), key: hex(key.to_bytes()), saved });
+            let _ = results.send((key, saved));
         }
     }
 
@@ -298,30 +294,19 @@ fn random_scalar() -> Scalar {
     *NonZeroScalar::generate_from_rng(&mut rand::rng())
 }
 
+/// `n` in the largest of `units` (size, decimals, name; largest first) that it reaches.
+fn in_unit(n: f64, units: &[(f64, usize, &str)]) -> String {
+    let (size, decimals, name) = units.iter().find(|u| n >= u.0).unwrap_or(&units[units.len() - 1]);
+    format!("{:.decimals$}{name}", n / size)
+}
+
 fn format_metric(n: f64) -> String {
-    if n >= 1e9 {
-        format!("{:.2}G", n / 1e9)
-    } else if n >= 1e6 {
-        format!("{:.2}M", n / 1e6)
-    } else if n >= 1e3 {
-        format!("{:.2}k", n / 1e3)
-    } else {
-        format!("{:.0}", n)
-    }
+    in_unit(n, &[(1e9, 2, "G"), (1e6, 2, "M"), (1e3, 2, "k"), (1.0, 0, "")])
 }
 
 fn format_eta(secs: f64) -> String {
-    if !secs.is_finite() {
-        "∞".into()
-    } else if secs < 60.0 {
-        format!("{:.0}s", secs)
-    } else if secs < 3600.0 {
-        format!("{:.0}m", secs / 60.0)
-    } else if secs < 86400.0 {
-        format!("{:.1}h", secs / 3600.0)
-    } else {
-        format!("{:.1}d", secs / 86400.0)
-    }
+    if !secs.is_finite() { return "∞".into() }
+    in_unit(secs, &[(86400.0, 1, "d"), (3600.0, 1, "h"), (60.0, 0, "m"), (1.0, 0, "s")])
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -392,9 +377,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     thread::spawn(move || search.save(keys, args.count, &password, &save_dir, results_tx));
     let mut saved = 0;
     for i in 1..=args.count {
-        let found = search.next_wallet(&results, args.count + 1 - i, args.count);
-        let (address, key) = (found.address, found.key);
-        search.pb.suspend(|| match found.saved {
+        let (key, result) = search.next_wallet(&results, args.count + 1 - i, args.count);
+        let (address, key) = (checksummed(&address(&key)), hex(key.to_bytes()));
+        search.pb.suspend(|| match result {
             Ok(path) => {
                 let key = if args.show_key { key } else { redact_private_key(&key) };
                 say!(stdout, "\n🎉 Found wallet {i} of {}", args.count);

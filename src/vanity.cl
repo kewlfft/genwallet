@@ -150,6 +150,11 @@ inline ulong bswap64(ulong x) {
     return (x << 32) | (x >> 32);
 }
 
+// Theta's column parity and column update; rho + pi's step to lane j.
+#define PARITY(i) (st[i]^st[i+5]^st[i+10]^st[i+15]^st[i+20])
+#define COLUMN(i,d) t=d; for (int j=i;j<25;j+=5) st[j]^=t;
+#define RHO_PI(j,r) tmp=st[j]; st[j]=ROTL64(t,r); t=tmp;
+
 __constant ulong KECCAK_RC[24] = {
     0x0000000000000001UL,0x0000000000008082UL,0x800000000000808aUL,
     0x8000000080008000UL,0x000000000000808bUL,0x0000000080000001UL,
@@ -162,30 +167,14 @@ __constant ulong KECCAK_RC[24] = {
 
 inline void keccak_f1600(ulong st[25], int nrounds) {
     for (int r=0;r<nrounds;r++) {
-        ulong bc0,bc1,bc2,bc3,bc4,t,tmp;
-        bc0=st[0]^st[5]^st[10]^st[15]^st[20];
-        bc1=st[1]^st[6]^st[11]^st[16]^st[21];
-        bc2=st[2]^st[7]^st[12]^st[17]^st[22];
-        bc3=st[3]^st[8]^st[13]^st[18]^st[23];
-        bc4=st[4]^st[9]^st[14]^st[19]^st[24];
-        t=bc4^ROTL64(bc1,1); st[0]^=t;st[5]^=t;st[10]^=t;st[15]^=t;st[20]^=t;
-        t=bc0^ROTL64(bc2,1); st[1]^=t;st[6]^=t;st[11]^=t;st[16]^=t;st[21]^=t;
-        t=bc1^ROTL64(bc3,1); st[2]^=t;st[7]^=t;st[12]^=t;st[17]^=t;st[22]^=t;
-        t=bc2^ROTL64(bc4,1); st[3]^=t;st[8]^=t;st[13]^=t;st[18]^=t;st[23]^=t;
-        t=bc3^ROTL64(bc0,1); st[4]^=t;st[9]^=t;st[14]^=t;st[19]^=t;st[24]^=t;
+        ulong bc0=PARITY(0), bc1=PARITY(1), bc2=PARITY(2), bc3=PARITY(3), bc4=PARITY(4), t, tmp;
+        COLUMN(0, bc4^ROTL64(bc1,1)) COLUMN(1, bc0^ROTL64(bc2,1)) COLUMN(2, bc1^ROTL64(bc3,1))
+        COLUMN(3, bc2^ROTL64(bc4,1)) COLUMN(4, bc3^ROTL64(bc0,1))
         t=st[1];
-        tmp=st[10];st[10]=ROTL64(t,1);t=tmp;   tmp=st[7];st[7]=ROTL64(t,3);t=tmp;
-        tmp=st[11];st[11]=ROTL64(t,6);t=tmp;   tmp=st[17];st[17]=ROTL64(t,10);t=tmp;
-        tmp=st[18];st[18]=ROTL64(t,15);t=tmp;  tmp=st[3];st[3]=ROTL64(t,21);t=tmp;
-        tmp=st[5];st[5]=ROTL64(t,28);t=tmp;    tmp=st[16];st[16]=ROTL64(t,36);t=tmp;
-        tmp=st[8];st[8]=ROTL64(t,45);t=tmp;    tmp=st[21];st[21]=ROTL64(t,55);t=tmp;
-        tmp=st[24];st[24]=ROTL64(t,2);t=tmp;   tmp=st[4];st[4]=ROTL64(t,14);t=tmp;
-        tmp=st[15];st[15]=ROTL64(t,27);t=tmp;  tmp=st[23];st[23]=ROTL64(t,41);t=tmp;
-        tmp=st[19];st[19]=ROTL64(t,56);t=tmp;  tmp=st[13];st[13]=ROTL64(t,8);t=tmp;
-        tmp=st[12];st[12]=ROTL64(t,25);t=tmp;  tmp=st[2];st[2]=ROTL64(t,43);t=tmp;
-        tmp=st[20];st[20]=ROTL64(t,62);t=tmp;  tmp=st[14];st[14]=ROTL64(t,18);t=tmp;
-        tmp=st[22];st[22]=ROTL64(t,39);t=tmp;  tmp=st[9];st[9]=ROTL64(t,61);t=tmp;
-        tmp=st[6];st[6]=ROTL64(t,20);t=tmp;    st[1]=ROTL64(t,44);
+        RHO_PI(10,1)  RHO_PI(7,3)   RHO_PI(11,6)  RHO_PI(17,10) RHO_PI(18,15) RHO_PI(3,21)
+        RHO_PI(5,28)  RHO_PI(16,36) RHO_PI(8,45)  RHO_PI(21,55) RHO_PI(24,2)  RHO_PI(4,14)
+        RHO_PI(15,27) RHO_PI(23,41) RHO_PI(19,56) RHO_PI(13,8)  RHO_PI(12,25) RHO_PI(2,43)
+        RHO_PI(20,62) RHO_PI(14,18) RHO_PI(22,39) RHO_PI(9,61)  RHO_PI(6,20)  RHO_PI(1,44)
         for (int row=0; row<25; row+=5) {
             bc0=st[row];bc1=st[row+1];bc2=st[row+2];bc3=st[row+3];bc4=st[row+4];
             st[row]  =bc0^((~bc1)&bc2); st[row+1]=bc1^((~bc2)&bc3);
@@ -206,11 +195,7 @@ inline void keccak256_pubkey_lanes(fe x, fe y, ulong *l1, ulong *l2, ulong *l3) 
     st[16] ^= 0x8000000000000000UL;
     keccak_f1600(st, 23);
     // Pruned 24th round: address bytes come only from output lanes 1,2,3.
-    ulong c0=st[0]^st[5]^st[10]^st[15]^st[20];
-    ulong c1=st[1]^st[6]^st[11]^st[16]^st[21];
-    ulong c2=st[2]^st[7]^st[12]^st[17]^st[22];
-    ulong c3=st[3]^st[8]^st[13]^st[18]^st[23];
-    ulong c4=st[4]^st[9]^st[14]^st[19]^st[24];
+    ulong c0=PARITY(0), c1=PARITY(1), c2=PARITY(2), c3=PARITY(3), c4=PARITY(4);
     ulong d0=c4^ROTL64(c1,1), d1=c0^ROTL64(c2,1), d2=c1^ROTL64(c3,1);
     ulong d3=c2^ROTL64(c4,1), d4=c3^ROTL64(c0,1);
     ulong b0=(st[0]^d0);
